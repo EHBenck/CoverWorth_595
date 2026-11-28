@@ -5,6 +5,11 @@ from backend_client import BACKEND_URL, authenticated_session, csrf_headers
 from utilities.nav_wrapper import build_app_shell
 from utilities.attachments import attachment_url
 from utilities.inventory_table import add_view_mode_toggle, render_data_table
+from pages.inventory import (
+    fetch_inventory_categories,
+    fetch_inventory_id,
+    fetch_inventory_locations,
+)
 from utilities.page_states import (
     BACKEND_UNAVAILABLE,
     NOT_ENOUGH_COMPARABLES,
@@ -452,6 +457,17 @@ async def valuations_page():
             fetch_inventory_items,
             cookies,
         )
+        inventory_id = await run.io_bound(fetch_inventory_id, cookies)
+        locations = (
+            await run.io_bound(fetch_inventory_locations, inventory_id, cookies)
+            if inventory_id
+            else []
+        )
+        categories = (
+            await run.io_bound(fetch_inventory_categories, inventory_id, cookies)
+            if inventory_id
+            else []
+        )
     except SessionExpired:
         end_session()
         return
@@ -466,6 +482,16 @@ async def valuations_page():
     except Exception:
         pass  # Photos are optional; rows fall back to an icon.
 
+    location_options = {"all": "All Locations"}
+    location_options.update({
+                location["public_id"]: location["path"]
+                for location in (locations or [])
+            })
+    category_options = {"all": "All Categories"}
+    category_options.update({
+        category["public_id"]: category["name"]
+        for category in categories
+    })
     loading.delete()
 
     live_valuation = {"result": None, "photo_url": None}
@@ -817,40 +843,16 @@ async def valuations_page():
 
 
                 category_filter = ui.select(
-                    [
-                        "All Categories",
-                        "Electronics",
-                        "Watches",
-                        "Sports",
-                        "Collectibles",
-                        "Furniture",
-                    ],
-                    value="All Categories",
-                    on_change=lambda _:
-                    refresh_table(),
-                ).props(
-                    "outlined dense"
-                ).classes(
-                    "filter-control w-[190px]"
-                )
-
+                    category_options,
+                    value="all",
+                    on_change=lambda _: refresh_table(),
+                ).props("outlined dense").classes("filter-control w-[190px]")
 
                 location_filter = ui.select(
-                    [
-                        "All Locations",
-                        "Office",
-                        "Bedroom",
-                        "Living Room",
-                        "Garage",
-                    ],
-                    value="All Locations",
-                    on_change=lambda _:
-                    refresh_table(),
-                ).props(
-                    "outlined dense"
-                ).classes(
-                    "filter-control w-[190px]"
-                )
+                    location_options,
+                    value="all",
+                    on_change=lambda _: refresh_table(),
+                ).props("outlined dense").classes("filter-control w-[190px]")
 
 
                 view_mode = add_view_mode_toggle(
@@ -896,23 +898,16 @@ async def valuations_page():
 
                     # -----------------------------------------
                     # CATEGORY FILTER
-                    # -----------------------------------------
-
-                    if (
-                        category != "All Categories"
-                        and item["category"] != category
-                    ):
+                    # -----------------------------------------   
+                                     
+                    if category != "all" and item.get("category_id") != category:
                         continue
-
 
                     # -----------------------------------------
                     # LOCATION FILTER
                     # -----------------------------------------
 
-                    if (
-                        location != "All Locations"
-                        and item["location"] != location
-                    ):
+                    if location != "all" and item.get("location_id") != location:
                         continue
 
 
