@@ -1,9 +1,7 @@
 from datetime import date, datetime
 from unicodedata import name
-
 import requests
 from nicegui import app, run, ui
-
 from backend_client import BACKEND_URL, authenticated_session, csrf_headers
 from utilities.nav_wrapper import build_app_shell
 from utilities.attachments import attachment_url
@@ -360,20 +358,21 @@ async def edit_item_page(item_id: str):
                             f"outlined type=date max={today.isoformat()}"
                         ).classes("form-control w-full")
 
-                        purchase_amount_input = ui.number(
-                            label="Purchase Price ($) *",
-                            value=(
-                                float(item["purchase_amount"])
-                                if item.get("purchase_amount") not in (None, "")
-                                else None
-                            ),
-                            min=0,
-                            step=0.01,
-                            precision=2,
-                            format="%.2f",
-                        ).props("outlined").classes(
-                            "form-control w-full"
-                        )
+                        with ui.column().classes("w-full gap-1"):
+                            purchase_amount_input = ui.number(
+                                label="Purchase Price ($) *",
+                                value=(
+                                    float(item["purchase_amount"])
+                                    if item.get("purchase_amount") not in (None, "")
+                                    else None
+                                ),
+                                min=0,
+                                step=0.01,
+                                precision=2,
+                                format="%.2f",
+                            ).props("outlined").classes("form-control w-full")
+
+                            amount_error = ui.label().classes("field-error hidden")
 
                         manual_value_input = ui.number(
                             label="Manual Value ($)",
@@ -392,7 +391,6 @@ async def edit_item_page(item_id: str):
 
                     with ui.row().classes("w-full gap-6"):
                         date_error = ui.label().classes("field-error hidden")
-                        amount_error = ui.label().classes("field-error hidden")
 
                     ui.label(
                         "Enter a manual value to override the item's current value. "

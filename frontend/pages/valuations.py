@@ -716,7 +716,7 @@ async def valuations_page():
 
         item["current_value"] = float(item.get("estimated_value") or 0)
 
-        updated_at = item.get("updated_at")
+        updated_at = item.get("valuation_date")
         if updated_at:
             updated = datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
             item["days_old"] = (today - updated).days
@@ -797,18 +797,9 @@ async def valuations_page():
             with ui.tabs().classes(
                 "valuation-tabs w-full px-4"
             ) as tabs:
-
-                all_tab = ui.tab(
-                    "All Items (128)"
-                )
-
-                review_tab = ui.tab(
-                    "Needs Review (8)"
-                )
-
-                recent_tab = ui.tab(
-                    "Updated Recently (3)"
-                )
+                all_tab = ui.tab("all", label="All Items")
+                review_tab = ui.tab("review", label="Needs Review")
+                recent_tab = ui.tab("recent", label="Updated Recently")
 
 
             # ------------------------------------------------
@@ -878,6 +869,19 @@ async def valuations_page():
 
                 filtered_items = []
 
+                total_count = len(inventory_items)
+
+                review_count = sum(
+                    item["status"] == "Needs Review" for item in inventory_items
+                )
+                recent_count = sum(
+                    item["days_old"] <= 30 for item in inventory_items
+                )
+
+                all_tab.set_label(f"All Items ({total_count})")
+                review_tab.set_label(f"Needs Review ({review_count})")
+                recent_tab.set_label(f"Updated Recently ({recent_count})")
+                                
                 for item in inventory_items:
 
                     # -----------------------------------------
@@ -915,16 +919,10 @@ async def valuations_page():
                     # TAB FILTER
                     # -----------------------------------------
 
-                    if (
-                        selected_tab == review_tab
-                        and item["status"] != "Needs Review"
-                    ):
+                    if selected_tab == "review" and item["status"] != "Needs Review":
                         continue
 
-                    if (
-                        selected_tab == recent_tab
-                        and item["days_old"] > 30
-                    ):
+                    if selected_tab == "recent" and item["days_old"] > 30:
                         continue
 
 
@@ -986,7 +984,12 @@ async def valuations_page():
                             "flat round dense color=grey-8"
                         ):
                             with ui.menu():
-                                ui.menu_item("View Item")
+                                ui.menu_item(
+                                    "View Item",
+                                    on_click=lambda item=item: ui.navigate.to(
+                                        f'/item/{item["public_id"]}'
+                                    ),
+                                )
                                 ui.menu_item("Valuation History", on_click=lambda item=item: show_valuation_history(item))
                                 ui.menu_item("Update Valuation")
 
@@ -995,7 +998,7 @@ async def valuations_page():
                         "table-footer items-center justify-between"
                     ):
                         ui.label(
-                            f"Showing {len(filtered_items)} of 128 items"
+                           f"Showing {len(filtered_items)} of {total_count} items"
                         ).classes("text-sm muted")
 
                         with ui.row().classes("items-center gap-4"):
@@ -1004,9 +1007,9 @@ async def valuations_page():
                                 "dense borderless"
                             ).classes("w-16")
                             ui.label(
-                                f"1–{len(filtered_items)} of 128"
+                                f"1–{len(filtered_items)} of {total_count}"
                                 if filtered_items
-                                else "0 of 128"
+                                else f"0 of {total_count}"
                             ).classes("text-sm")
                             ui.button(icon="chevron_left").props(
                                 "flat round disable color=grey-6"
