@@ -1303,6 +1303,9 @@ def item_list(request):
                     else None
                 ),
                 "effective_value_source": item.effective_value_source,
+                "valuation_date": (
+                    item.valuation_date.isoformat() if item.valuation_date else None
+                ),
                 "updated_at": item.updated_at.isoformat(),
                 "primary_photo_url": _primary_photo_url(item),
             }

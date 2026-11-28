@@ -1,8 +1,6 @@
 from datetime import date
-
 import requests
 from nicegui import app, ui
-
 from backend_client import (
     BACKEND_URL,
     authenticated_session,
@@ -432,22 +430,23 @@ async def add_item_page(
                             .props(f'outlined type=date max="{date.today().isoformat()}"')
                             .classes("form-control w-full")
                         )       
-
-                        purchase_amount_input = (
-                            ui.number(
-                                label=("Purchase Price ($) *"),
-                                min=0,
-                                step=0.01,
-                                precision=2,
-                                format="%.2f",
-                                validation={
-                                    "Purchase price cannot be negative.": lambda value: 
-                                        value is None or value >= 0,
-                                }
+                        with ui.column().classes("w-full gap-1"):
+                            purchase_amount_input = (
+                                ui.number(
+                                    label=("Purchase Price ($) *"),
+                                    min=0,
+                                    step=0.01,
+                                    precision=2,
+                                    format="%.2f",
+                                    validation={
+                                        "Purchase price cannot be negative.": lambda value:
+                                            value is None or value >= 0,
+                                    }
+                                )
+                                .props("outlined")
+                                .classes("form-control w-full")
                             )
-                            .props("outlined")
-                            .classes("form-control w-full")
-                        )
+                            amount_error = ui.label().classes("field-error hidden")
 
                         manual_value_input = (
                             ui.number(
@@ -464,8 +463,6 @@ async def add_item_page(
                     with ui.row().classes("w-full gap-6"):
 
                         date_error = ui.label().classes("field-error hidden")
-
-                        amount_error = ui.label().classes("field-error hidden")
 
                     ui.label(
                         (
