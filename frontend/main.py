@@ -35,5 +35,5 @@ ui.run(
         "NICEGUI_STORAGE_SECRET",
         "coverworth-development-storage-secret",
     ),
-    reload=False,
+    reload=os.getenv("NICEGUI_RELOAD", "").strip().lower() == "true",
 )

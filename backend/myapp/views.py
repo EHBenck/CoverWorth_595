@@ -1278,6 +1278,7 @@ def item_list(request):
                     if item.category
                     else None
                 ),
+                "category_id": str(item.category.public_id) if item.category_id else None,
                 "location": (
                     item.location.path
                     if item.location
