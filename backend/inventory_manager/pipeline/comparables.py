@@ -4,8 +4,15 @@ import re
 ACCESSORY_OR_PART = re.compile(
     r"\b(?:replacement|compatible with|for parts|parts only|deluxe parts|"
     r"blade only|stand only|stand for|monitor stand and base|display case|box only|replica parts|bundle|"
+    r"monitor stand(?= (?:[a-z]*[0-9]|used\b)|$)|"
     r"lot|hose|wand|dust cup|canister|floor nozzle|power head|motor base|"
     r"motor body|filters?)\b"
+)
+
+DCD771_MODELS = {"dcd771", "dcd771b", "dcd771c", "dcd771c2"}
+DCD771_TOOL_ONLY = re.compile(
+    r"\b(?:bare tool|tool only|drill only|no batter(?:y|ies)|"
+    r"without (?:a )?batter(?:y|ies))\b"
 )
 
 
@@ -22,7 +29,23 @@ def select_name_matches(rows, item_name, *, brand="", model_number=""):
     name = normalize_title(item_name)
     model_words = set(normalize_title(model_number).split())
     required_words = set(name.split()) | set(normalize_title(brand).split())
-    required_words |= model_words
+    is_dcd771 = (
+        normalize_title(brand) == "dewalt"
+        and normalize_title(model_number) in DCD771_MODELS
+    )
+    if is_dcd771:
+        required_words -= DCD771_MODELS
+    else:
+        required_words |= model_words
+
+    is_steelcase_leap_v2 = (
+        normalize_title(brand) == "steelcase"
+        and model_words == {"leap", "v2"}
+    )
+
+    is_logitech_m185 = (
+        normalize_title(brand) == "logitech" and model_words == {"m185"}
+    )
 
     if not has_specific_identity(item_name, model_number):
         return []
@@ -35,11 +58,31 @@ def select_name_matches(rows, item_name, *, brand="", model_number=""):
         if ACCESSORY_OR_PART.search(title):
             continue
 
-        if model_words:
+        if is_dcd771:
+            title_words = set(title.split())
+            matches = (
+                required_words <= title_words
+                and bool(DCD771_MODELS & title_words)
+                and not DCD771_TOOL_ONLY.search(title)
+            )
+
+        elif is_steelcase_leap_v2:
+            title_words = set(title.split())
+            matches = (
+                required_words - {"office", "chair", "chairs"} <= title_words
+                and bool({"chair", "chairs"} & title_words)
+            )
+        elif is_logitech_m185:
+            first_mouse_model = re.search(r"\bm[0-9]{3}\b", title)
+            matches = (
+                required_words <= set(title.split())
+                and first_mouse_model is not None
+                and first_mouse_model.group() == "m185"
+            )
+        elif model_words:
             matches = required_words <= set(title.split())
         else:
             matches = f" {name} " in f" {title} "
-
         if matches:
             kept.append(row)
 
