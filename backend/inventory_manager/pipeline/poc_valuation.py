@@ -55,7 +55,7 @@ def estimate(rows, query, want_condition="used", *, configuration=None, item_nam
                 continue
 
             kept.append(row)
-    elif catalog_item is None and want_condition == "used":
+    elif catalog_item is None and want_condition in {"used", "new"}:
         fallback_name = item_name or query
         needs_item_details = not has_specific_identity(fallback_name, model_number)
         kept = select_name_matches(

@@ -70,9 +70,10 @@ class ComparableFallbackTests(TestCase):
             Decimal("49.99"),
             "used",
         )
+
         stand_only = Listing(
-            "Dell Monitor Stand and Base plate for P2422H/HE P2423D/DE",
-            Decimal("20.00"),
+            "Dell P2422H Monitor Stand (P2222H P2422HE U2422H U2422HE C2423H) USED",
+            Decimal("16.73"),
             "used",
         )
 
@@ -85,4 +86,57 @@ class ComparableFallbackTests(TestCase):
         )
 
         self.assertEqual(result["comparables"], [with_stand, without_stand])
+        self.assertIsNone(result["estimate"])
+
+    def test_dcd771_accepts_kit_suffix_and_rejects_bare_tool(self):
+        kit = Listing(
+            "DeWalt DCD771C2 Cordless Drill Kit with Battery and Charger",
+            Decimal("54.99"),
+            "used",
+        )
+        bare_tool = Listing(
+            "DeWalt DCD771 Cordless Drill Bare Tool Only",
+            Decimal("29.99"),
+            "used",
+        )
+
+        result = estimate(
+            [kit, bare_tool],
+            "Cordless Drill DeWalt DCD771",
+            want_condition="used",
+            item_name="Cordless Drill",
+            brand="DeWalt",
+            model_number="DCD771",
+        )
+
+        self.assertEqual(result["comparables"], [kit])
+        self.assertEqual(result["n"], 1)
+        self.assertIsNone(result["estimate"])
+        
+    def test_steelcase_leap_v2_matches_chair_title_variations(self):
+        plural_title = Listing(
+            "Steelcase Leap V2 Office Chairs",
+            Decimal("200.00"),
+            "used",
+        )
+        title_without_office = Listing(
+            "Steelcase Leap V2 Chair Fully Loaded Fully Assembled In Box",
+            Decimal("250.00"),
+            "used",
+        )
+
+        result = estimate(
+            [plural_title, title_without_office],
+            "Office Chair Steelcase Leap V2",
+            want_condition="used",
+            item_name="Office Chair",
+            brand="Steelcase",
+            model_number="Leap V2",
+        )
+
+        self.assertEqual(
+            result["comparables"],
+            [plural_title, title_without_office],
+        )
+        self.assertEqual(result["n"], 2)
         self.assertIsNone(result["estimate"])
