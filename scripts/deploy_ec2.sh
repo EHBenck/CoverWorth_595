@@ -3,8 +3,14 @@ set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
 
+apply=false
+if [[ ${1:-} == "--apply" ]]; then
+    apply=true
+    shift
+fi
+
 if [[ $# -ne 1 || ! $1 =~ ^[0-9a-fA-F]{7,40}$ ]]; then
-    echo "Usage: bash scripts/deploy_ec2.sh <commit-sha>" >&2
+    echo "Usage: bash scripts/deploy_ec2.sh [--apply] COMMIT_SHA" >&2
     exit 1
 fi
 
@@ -27,6 +33,36 @@ echo "Files that would change:"
 git diff --name-status "$current" "$target"
 
 echo "Dependency or migration changes:"
-git diff --name-status "$current" "$target" -- \
+dependency_changes=$(git diff --name-status "$current" "$target" -- \
     backend/requirements.txt frontend/requirements.txt \
-    ':(glob)backend/**/migrations/*.py'
+    ':(glob)backend/**/migrations/*.py')
+printf '%s\n' "${dependency_changes:-None}"
+
+if [[ "$apply" == false ]]; then
+    echo "Preview complete. No deployment performed."
+    exit 0
+fi
+
+if [[ -n "$dependency_changes" ]]; then
+    echo "This release needs a separate dependency or migration step." >&2
+    exit 1
+fi
+
+if ! git merge-base --is-ancestor "$current" "$target"; then
+    echo "Apply requires a forward update from the current commit." >&2
+    exit 1
+fi
+
+if [[ "$current" == "$target" ]]; then
+    echo "The target is already checked out. No restart needed."
+    exit 0
+fi
+
+echo "Rollback commit: $current"
+git switch --detach "$target"
+.venv/bin/python backend/manage.py check
+sudo systemctl restart coverworth-django coverworth-nicegui
+curl -fsS --retry 5 --retry-connrefused --retry-delay 2 \
+    http://127.0.0.1:8000/api/health/
+sudo systemctl is-active coverworth-django coverworth-nicegui
+echo "Deployed commit: $target"
