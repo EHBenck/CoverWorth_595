@@ -19,6 +19,45 @@ DCD771_TOOL_ONLY = re.compile(
 def normalize_title(text):
     return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
 
+def deduplicate_comparables(rows):
+    seen = set()
+    unique = []
+    for row in rows:
+        seller = row.seller_username.strip().casefold()
+        image = row.image_url.strip()
+        if seller and image:
+            key = (seller, image, normalize_title(row.title), row.price, row.condition)
+            if key in seen:
+                continue
+            seen.add(key)
+        unique.append(row)
+    return unique
+
+def matches_model_optional_title(title, *, brand, term_groups):
+    title = f" {normalize_title(title)} "
+    brand = normalize_title(brand)
+
+    if not brand or f" {brand} " not in title or ACCESSORY_OR_PART.search(title):
+        return False
+
+    return bool(term_groups) and all(
+        any(f" {normalize_title(term)} " in title for term in alternatives)
+        for alternatives in term_groups
+    )
+
+def select_sectional_fallback(rows, *, item_name, brand, want_condition):
+    name = f" {normalize_title(item_name)} "
+    if " sectional " not in name and " l shaped " not in name:
+        return []
+
+    groups = (("sofa", "couch", "sectional"), ("sectional", "L-shaped"))
+    return [
+        row for row in rows
+        if row.condition == want_condition
+        and row.price.is_finite()
+        and row.price > 0
+        and matches_model_optional_title(row.title, brand=brand, term_groups=groups)
+    ]
 
 def has_specific_identity(item_name, model_number=""):
     return bool(normalize_title(model_number)) or (

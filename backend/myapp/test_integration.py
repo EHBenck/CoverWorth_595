@@ -32,6 +32,7 @@ from myapp.models import (
     ComparableListing,
 )
 from inventory_manager.pipeline.schemas import Listing
+from django.test import override_settings
 
 User = get_user_model()
 
@@ -445,6 +446,77 @@ class BasicApiErrorTestCase(TestCase):
         self.assertEqual(self.owner.get("/api/dashboard/").status_code, 401)
 
 class ValuationPersistenceTestCase(TestCase):
+    @override_settings(VALUATION_ML_FALLBACK_ENABLED=True)
+    @patch("myapp.views.select_ml_comparables")
+    @patch("myapp.views.search_ebay")
+    def test_ml_fallback_recovers_estimate_and_handles_missing_model(
+        self, mock_search, mock_ml
+    ):
+        self.item.name = "Herman Miller Aeron Remastered"
+        self.item.brand = "Herman Miller"
+        self.item.model_number = "AER1B"
+        self.item.condition = "used"
+        self.item.save()
+
+        listings = [
+            Listing(
+                "Herman Miller Aeron Remastered Size B",
+                Decimal(price), "used", str(index),
+            )
+            for index, price in enumerate(("800", "900", "1000"), start=1)
+        ]
+        mock_search.return_value = listings
+        mock_ml.side_effect = [listings, FileNotFoundError("Model artifact missing")]
+        url = f"/api/item/{self.item.public_id}/valuation/?ebay_category_id=12345"
+
+        with patch("myapp.views.load_comparable_model", return_value={"model_version": "test-v1"}):
+            recovered = self.frontend.post_form(url, {})
+        self.assertEqual(recovered.status_code, 200, recovered.content)
+        self.assertEqual(recovered.json()["estimate"], 900)
+        self.assertIn("ML-assisted", recovered.json()["message"])
+        mock_ml.assert_called_once_with(listings, self.item.name, "used")
+
+        run = ValuationRun.objects.get(item=self.item)
+        self.assertEqual(run.input_snapshot["matching_method"], "ml_fallback")
+        self.assertEqual(run.input_snapshot["model_version"], "test-v1")
+
+        with self.assertLogs("myapp.views", level="ERROR"):
+            unavailable = self.frontend.post_form(url, {})
+        self.assertEqual(unavailable.status_code, 200, unavailable.content)
+        self.assertIsNone(unavailable.json()["estimate"])
+
+    @patch("myapp.views.search_ebay")
+    def test_smart_search_recovers_sectional_estimate(self, mock_search):
+        self.item.name = "L-Shaped Sectional Sofa"
+        self.item.brand = "La-Z-Boy"
+        self.item.model_number = ""
+        self.item.condition = "used"
+        self.item.save()
+
+        initial = [
+            Listing("La-Z-Boy L-Shaped Sectional Sofa", Decimal("500"), "used", "1"),
+        ]
+        broader = initial + [
+            Listing("La-Z-Boy Reclining Sectional", Decimal("650"), "used", "2"),
+            Listing("La-Z-Boy Sectional Couch", Decimal("800"), "used", "3"),
+            Listing("Gray Sectional Sofa", Decimal("100"), "used", "4"),
+        ]
+        mock_search.side_effect = [initial, initial, broader]
+        url = f"/api/item/{self.item.public_id}/valuation/"
+
+        regular = self.frontend.post_form(url, {})
+        self.assertEqual(regular.status_code, 200)
+        self.assertIsNone(regular.json()["estimate"])
+        self.assertEqual(regular.json()["sample_count"], 1)
+        self.assertEqual(mock_search.call_count, 1)
+
+        refined = self.frontend.post_form(f"{url}?ebay_category_id=38208", {})
+        self.assertEqual(refined.status_code, 200)
+        result = refined.json()
+        self.assertEqual(result["estimate"], 650)
+        self.assertEqual(result["message"], "Broader match: used La-Z-Boy sectionals.")
+        self.assertEqual({row["listing_id"] for row in result["comparables"]}, {"1", "2", "3"})
+
     def setUp(self):
         self.frontend = FrontendClient()
         self.frontend.register("valuation_user")

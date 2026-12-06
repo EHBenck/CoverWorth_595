@@ -30,6 +30,8 @@ def parse_listings(data):
                 listing_id=s.get("itemId", ""),
                 url=s.get("itemWebUrl", ""),
                 short_description=s.get("shortDescription") or "",
+                seller_username=(s.get("seller") or {}).get("username") or "",
+                image_url=(s.get("image") or {}).get("imageUrl") or "",
             )
         )
     return rows

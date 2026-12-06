@@ -1325,7 +1325,8 @@ async def valuations_page():
                             )
 
                             ui.label(
-                                f'{preview["sample_count"]} comparable listings'
+                                f'{preview["sample_count"]} comparable '
+                                f'{"listing" if preview["sample_count"] == 1 else "listings"}'
                             ).classes(
                                 "text-sm font-semibold"
                             )
@@ -1401,7 +1402,7 @@ async def valuations_page():
                             elif preview["estimate"] is None:
                                 callout = result.get("message") or NOT_ENOUGH_COMPARABLES
                             else:
-                                callout = (
+                                callout = result.get("message") or (
                                     f'Estimate based on {preview["sample_count"]} '
                                     "comparable eBay listings."
                                 )

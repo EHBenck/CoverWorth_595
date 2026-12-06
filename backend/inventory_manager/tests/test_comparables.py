@@ -6,6 +6,19 @@ from inventory_manager.pipeline.schemas import Listing
 
 
 class ComparableFallbackTests(TestCase):
+    def test_three_comparables_need_two_sellers_when_all_are_known(self):
+        for listing in self.complete_units:
+            listing.seller_username = "vacuum-shop"
+
+        result = self.estimate_shark(self.complete_units)
+        self.assertEqual(result["n"], 3)
+        self.assertIsNone(result["estimate"])
+        self.assertIn("one seller", result["message"])
+
+        self.complete_units[-1].seller_username = "another-seller"
+        result = self.estimate_shark(self.complete_units)
+        self.assertEqual(result["n"], 3)
+        self.assertEqual(result["estimate"], 70)
     def setUp(self):
         self.complete_units = [
             Listing("Shark NV352 Navigator Lift-Away Upright Vacuum", Decimal("60"), "used"),

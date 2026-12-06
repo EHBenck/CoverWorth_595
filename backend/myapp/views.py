@@ -31,7 +31,11 @@ from .reports.csv import build_csv_report
 from .reports.pdf import build_pdf_report
 
 from inventory_manager.pipeline.ebay_client import search_ebay, suggest_ebay_categories
-from inventory_manager.pipeline.poc_valuation import estimate
+from inventory_manager.pipeline.poc_valuation import estimate, summarize_comparables
+from inventory_manager.pipeline.comparables import normalize_title, select_sectional_fallback
+import logging
+from django.conf import settings
+from inventory_manager.pipeline.ml_comparables import select_ml_comparables, load_comparable_model
 
 def _attachment_file_url(attachment):
     """Keep private storage paths out of API responses."""
@@ -1974,6 +1978,58 @@ def item_valuation_api(request, item_id):
     except (requests.exceptions.RequestException, RuntimeError, ValueError, KeyError):
         return JsonResponse({"error": "Unable to retrieve eBay listings"}, status=502,)
     
+    name = f" {normalize_title(item.name)} "
+    brand = (item.brand or "").strip()
+    if (
+        result["estimate"] is None
+        and category_id == "38208"
+        and condition == "used"
+        and not (item.model_number or "").strip()
+        and brand
+        and (" sectional " in name or " l shaped " in name)
+    ):
+        fallback_query = f"{brand} sectional sofa"
+        try:
+            fallback_rows = search_ebay(fallback_query, category_id=category_id)
+        except (requests.exceptions.RequestException, RuntimeError, ValueError, KeyError):
+            pass  # Keep the original result if the retry fails.
+        else:
+            selected = select_sectional_fallback(
+                fallback_rows, item_name=item.name, brand=brand, want_condition=condition,
+            )
+            fallback = summarize_comparables(selected, fallback_query, want_condition=condition)
+            if fallback["estimate"] is not None:
+                rows = fallback_rows
+                result = fallback
+                result["matching_method"] = "sectional_fallback"
+                result["message"] = f"Broader match: used {brand} sectionals."
+    if (
+        settings.VALUATION_ML_FALLBACK_ENABLED
+        and result["estimate"] is None
+        and condition == "used"
+        and category_id
+        and brand
+        and (item.model_number or "").strip()
+    ):
+        try:
+            selected = select_ml_comparables(rows, item.name, condition)
+            ml_result = summarize_comparables(
+                selected, search_query, want_condition=condition
+            )
+            if ml_result["estimate"] is not None:
+                ml_result["model_version"] = load_comparable_model()["model_version"]
+        except Exception:
+            logging.getLogger(__name__).exception("ML valuation fallback failed")
+        else:
+            if ml_result["estimate"] is not None:
+                result = ml_result
+                result["matching_method"] = "ml_fallback"
+                result["message"] = (
+                    "Estimate uses ML-assisted matching. Review the listings before accepting."
+                )
+            elif ml_result["n"] > result["n"]:
+                result = ml_result
+                
     valuation_run = None
 
     if result["estimate"] is not None:
@@ -2003,6 +2059,8 @@ def item_valuation_api(request, item_id):
                 "confidence": result["confidence"],
                 "ebay_category_id": category_id or None,
                 "ebay_category_label": (category_label or None) if category_id else None,
+                "matching_method": result.get("matching_method", "rules"),
+                "model_version": result.get("model_version"),
             },
             started_at=timezone.now(),
             completed_at=timezone.now(),

@@ -9,3 +9,5 @@ class Listing:
     listing_id: str = ""
     url: str = ""
     short_description: str = ""
+    seller_username: str = ""
+    image_url: str = ""
