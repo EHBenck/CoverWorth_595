@@ -39,3 +39,6 @@ backend/db.backup-before-migration.sqlite3
 .neon
 AGENTS.md
 CLAUDE.md
+
+#ML Model
+/backend/inventory_manager/model_artifacts/

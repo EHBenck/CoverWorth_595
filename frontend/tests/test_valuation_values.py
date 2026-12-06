@@ -58,6 +58,16 @@ async def test_preview_and_cancel_preserve_current_value(user: User, account, ap
 
     click_button(user, "Update")
     await user.should_see("Live estimate: $248.31", retries=20)
+    await user.should_see(marker="valuation-preview-comparables")
+    history = api.get(f"/api/item/{item_id}/valuation/history/").json()["history"]
+    expected_title = history[0]["comparables"][0]["title"]
+
+    with user:
+        expansion = next(iter(user.find(marker="valuation-preview-comparables").elements))
+        assert any(
+            getattr(element, "text", None) == expected_title
+            for element in expansion.descendants()
+        )
     await user.should_see("Accept $248.31")
     await assert_value(user, f"valuation-value-{item_id}", "$799.00")
     saved = api.item(item_id).json()["item"]

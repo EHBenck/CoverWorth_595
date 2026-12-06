@@ -30,6 +30,9 @@ load_dotenv(neon_env if neon_env.is_file() else neon_env.with_name(".env.local")
 # Local development starts without credentials. A non-development deployment
 # must explicitly supply a secret rather than reuse the public fallback.
 DEBUG = config("DEBUG", default=True, cast=bool)
+VALUATION_ML_FALLBACK_ENABLED = config(
+    "VALUATION_ML_FALLBACK_ENABLED", default=False, cast=bool
+)
 _DEVELOPMENT_SECRET = "coverworth-development-django-key-change-before-deploy"
 SECRET_KEY = config("SECRET_KEY", default=_DEVELOPMENT_SECRET)
 if not SECRET_KEY or (not DEBUG and SECRET_KEY == _DEVELOPMENT_SECRET):

@@ -207,6 +207,35 @@ until you explicitly make those policy choices. Real mail delivery, S3, TLS,
 and hosted PostgreSQL require external-service testing and are not covered by
 the local demo instructions.
 
+## ML-assisted valuation fallback
+
+CoverWorth uses eBay asking prices to estimate inventory value. It tries the
+existing matching rules first. When the rules find too few comparables, the
+optional ML fallback can try again for used Smart Search items with a brand
+and model. Both paths use the same duplicate checks, IQR filter, and median.
+
+### Prepare and enable the model
+
+From `backend`, install the pinned backend dependencies and train the model
+offline using the original weak-label training CSV:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -B -m inventory_manager.train_comparable_model
+```
+
+The script writes `inventory_manager/model_artifacts/comparable_lr.joblib`.
+The generated file is ignored by Git. For deployment, install a trusted copy
+separately and set `VALUATION_ML_MODEL_PATH` to its absolute path if it lives
+outside that default location.
+
+Set `VALUATION_ML_FALLBACK_ENABLED=true` and restart Django to enable it.
+The flag defaults to off. Set it to `false` and restart to disable it.
+If the model cannot be loaded, CoverWorth returns the original rules result.
+
+Saved estimates record the matching method and, when ML is used, the model
+version. Review the comparable listings before accepting an estimate.
+
 ## Repeatable demo data (CW86)
 
 After running `migrate`, initialize **sample data only** with one Django command

@@ -1,3 +1,5 @@
+from unittest import result
+
 import requests
 from concurrent.futures import ThreadPoolExecutor
 from nicegui import app, ui, run
@@ -264,10 +266,7 @@ ui.add_css("""
     }
 
     .confidence-fill {
-        width: 82%;
         height: 100%;
-
-        background: #16a34a;
 
         border-radius: 999px;
     }
@@ -369,8 +368,19 @@ def raise_for_backend_error(response):
         response=response,
     )
 
+def fetch_ebay_categories(query, cookies):
+    if not cookies:
+        raise SessionExpired()
 
-def fetch_live_valuation(item_id, cookies):
+    response = authenticated_session(cookies).get(
+        f"{BACKEND_URL}/api/valuation/category-suggestions/",
+        params={"q": query},
+        timeout=60,
+    )
+    raise_for_backend_error(response)
+    return response.json()["categories"]
+
+def fetch_live_valuation(item_id, cookies, category_id=None, category_label=None):
     """Request a live valuation from Django."""
 
     if not cookies:
@@ -382,6 +392,10 @@ def fetch_live_valuation(item_id, cookies):
         f"{BACKEND_URL}/api/item/{item_id}/valuation/",
         headers=csrf_headers(session),
         timeout=45,
+        params={
+            "ebay_category_id": category_id,
+            "ebay_category_label": category_label,
+        } if category_id else None,
     )
 
     raise_for_backend_error(response)
@@ -420,6 +434,19 @@ def accept_live_valuation(item_id, valuation_run_id, cookies):
 
     raise_for_backend_error(response)
     return response.json()
+
+def undo_live_valuation(item_id, valuation_run_id, cookies):
+    if not cookies:
+        raise SessionExpired()
+
+    session = authenticated_session(cookies)
+    response = session.post(
+        f"{BACKEND_URL}/api/item/{item_id}/valuation/undo/",
+        headers=csrf_headers(session),
+        data={"valuation_run_id": valuation_run_id},
+        timeout=15,
+    )
+    raise_for_backend_error(response)
 
 # ============================================================
 # VALUATIONS PAGE
@@ -504,7 +531,54 @@ async def valuations_page():
             return str(error)
         return "Something went wrong. Please try again."
 
-    async def update_valuation(item):
+    def open_refine_search(item):
+        with ui.dialog() as dialog, ui.card().classes("w-[540px] max-w-full p-5 gap-3"):
+            ui.label("Smart Search").classes("text-lg font-semibold")
+            ui.label(item["name"])
+            product_type = ui.input(
+                label="Item to look up",
+                value=item["name"],
+            ).classes("w-full")
+            category = ui.select({}, label="eBay search category").classes("w-full")
+
+            async def find_categories():
+                query = (product_type.value or "").strip()
+                if not query:
+                    ui.notify("Enter an item to look up.", type="warning")
+                    return
+
+                category.set_options({}, value=None)
+                find_button.disable()
+                try:
+                    cookies = app.storage.user.get("auth_cookies")
+                    choices = await run.io_bound(fetch_ebay_categories, query, cookies)
+                    category.set_options(choices, value=None)
+                    if not choices:
+                        ui.notify("No categories found. Try a more specific item name.")
+                except Exception as error:
+                    ui.notify(action_failed(error), type="negative")
+                finally:
+                    find_button.enable()
+
+            async def search_again():
+                if not category.value:
+                    ui.notify("Choose a search category.", type="warning")
+                    return
+                dialog.close()
+                await update_valuation(
+                    item,
+                    category_id=category.value,
+                    category_label=category.options[category.value],
+                )
+
+            find_button = ui.button("Find categories", on_click=find_categories)
+            with ui.row().classes("w-full justify-end"):
+                ui.button("Cancel", on_click=dialog.close).props("flat")
+                ui.button("Search again", on_click=search_again)
+
+        dialog.open()
+
+    async def update_valuation(item, *, category_id=None, category_label=None):
         item_id = item.get("public_id")
 
         if not item_id:
@@ -523,6 +597,8 @@ async def valuations_page():
                 fetch_live_valuation,
                 item_id,
                 cookies,
+                category_id,
+                category_label,
             )
 
         except SessionExpired:
@@ -649,7 +725,21 @@ async def valuations_page():
             ).props("outline color=primary")
 
         dialog.open()
-        
+
+    async def undo_valuation(item):
+        try:
+            await run.io_bound(
+                undo_live_valuation,
+                item["public_id"],
+                item["undo_valuation_run_id"],
+                app.storage.user.get("auth_cookies"),
+            )
+        except Exception as error:
+            ui.notify(action_failed(error), type="negative")
+            return
+
+        ui.navigate.reload()
+
     async def accept_valuation():
         result = live_valuation["result"]
 
@@ -691,6 +781,8 @@ async def valuations_page():
                     item["current_value"] = saved["estimated_value"]
                     item["effective_value"] = saved["effective_value"]
                     item["effective_value_source"] = saved["effective_value_source"]
+                    item["accepted_ebay_category"] = saved.get("accepted_ebay_category")
+                    item["undo_valuation_run_id"] = saved.get("undo_valuation_run_id")
                     item["status"] = "Current"
                     item["days_old"] = 0
                     item["last_updated"] = "Just now"
@@ -759,26 +851,12 @@ async def valuations_page():
                 )
 
                 ui.label(
-                    "Keep your inventory values up to date."
+                    "Keep your inventory values up to date. Getting unrelated results? " \
+                    "Use Smart Search to choose an eBay category and try again. You " \
+                    "can review the listings before accepting an estimate."
                 ).classes(
                     "text-base muted"
                 )
-
-
-            ui.button(
-                "Update All",
-                icon="sync",
-                on_click=lambda:
-                ui.notify(
-                    "Valuation update started."
-                ),
-            ).props(
-                "unelevated "
-                "color=primary "
-                "no-caps"
-            ).classes(
-                "px-5 py-2 rounded-lg"
-            )
 
 
         # ====================================================
@@ -957,6 +1035,10 @@ async def valuations_page():
                                 "text-sm font-semibold"
                             )
                             ui.label(item["category"]).classes("text-xs muted")
+                            if item.get("accepted_ebay_category"):
+                                ui.label(
+                                    f'eBay category: {item["accepted_ebay_category"]}'
+                                ).classes("text-xs muted break-words")
 
                     ui.label(
                         f'${item["current_value"]:,.2f}'
@@ -974,16 +1056,27 @@ async def valuations_page():
                     else:
                         ui.label("Needs Review").classes("valuation-review")
 
-                    with ui.row().classes("items-center gap-1"):
-                        ui.button(
-                            "Update",
-                             on_click=lambda item=item: update_valuation(item),
-                        ).props("outline color=primary dense no-caps")
+                    with ui.row().classes("items-center gap-2 flex-nowrap"):
+                        with ui.column().classes("items-stretch gap-1"):
+                            ui.button(
+                                "Update",
+                                on_click=lambda item=item: update_valuation(item),
+                            ).props("unelevated color=primary dense no-caps")
+
+                            ui.button(
+                                "Smart Search",
+                                on_click=lambda item=item: open_refine_search(item),
+                            ).props("unelevated color=amber-4 text-color=grey-10 dense no-caps").classes("whitespace-nowrap")
 
                         with ui.button(icon="more_vert").props(
                             "flat round dense color=grey-8"
                         ):
                             with ui.menu():
+                                if item.get("undo_valuation_run_id"):
+                                    ui.menu_item(
+                                        "Undo accepted valuation",
+                                        on_click=lambda item=item: undo_valuation(item),
+                                    )
                                 ui.menu_item(
                                     "View Item",
                                     on_click=lambda item=item: ui.navigate.to(
@@ -1023,7 +1116,7 @@ async def valuations_page():
                     view_mode=view_mode,
                     grid_columns=(
                         "50px minmax(260px, 2fr) minmax(145px, 1fr) "
-                        "minmax(150px, 1fr) minmax(145px, 1fr) 125px"
+                        "minmax(150px, 1fr) minmax(145px, 1fr) 160px"
                     ),
                     wrapper_class="valuation-table-wrapper",
                     table_class="valuation-table",
@@ -1232,11 +1325,20 @@ async def valuations_page():
                             )
 
                             ui.label(
-                                f'{preview["sample_count"]} comparable listings'
+                                f'{preview["sample_count"]} comparable '
+                                f'{"listing" if preview["sample_count"] == 1 else "listings"}'
                             ).classes(
                                 "text-sm font-semibold"
                             )
-
+                            
+                        if result and result.get("estimate") is not None and result.get("comparables"):
+                            with ui.expansion("View comparable listings").classes("w-full").mark("valuation-preview-comparables"):
+                                for listing in result["comparables"]:
+                                    with ui.row().classes("w-full justify-between items-start"):
+                                        ui.label(listing["title"]).classes("flex-1")
+                                        ui.label(f'${listing["price"]:,.2f}')
+                                    if listing.get("url"):
+                                        ui.link("View on eBay", listing["url"], new_tab=True)
 
 
                     # Divider
@@ -1263,32 +1365,23 @@ async def valuations_page():
                             "text-sm muted"
                         )
 
+                        confidence = preview["confidence"]
+                        width, color = {
+                            "low": (25, "#b91c1c"),     # red
+                            "medium": (50, "#a16207"),  # yellow
+                            "high": (100, "#15803d"),    # green
+                        }.get(confidence.lower(), (0, "#64748b"))
 
-                        with ui.row().classes(
-                            "w-full "
-                            "items-center "
-                            "gap-3"
-                        ):
+                        with ui.row().classes("w-full items-center gap-3"):
+                            with ui.element("div").classes("confidence-bar flex-1"):
+                                if width:
+                                    ui.element("div").classes("confidence-fill").style(
+                                        f"width: {width}%; background: {color};"
+                                    )
 
-                            with ui.element(
-                                "div"
-                            ).classes(
-                                "confidence-bar flex-1"
-                            ):
-
-                                ui.element(
-                                    "div"
-                                ).classes(
-                                    "confidence-fill"
-                                )
-
-                            ui.label(
-                                preview["confidence"].title()
-                            ).classes(
-                                "text-sm "
-                                "font-semibold "
-                                "text-green-700"
-                            )
+                            ui.label(confidence.capitalize() if width else confidence).classes(
+                                "text-sm font-semibold"
+                            ).style(f"color: {color};")
 
                         # AI explanation
                         with ui.row().classes(
@@ -1309,7 +1402,7 @@ async def valuations_page():
                             elif preview["estimate"] is None:
                                 callout = result.get("message") or NOT_ENOUGH_COMPARABLES
                             else:
-                                callout = (
+                                callout = result.get("message") or (
                                     f'Estimate based on {preview["sample_count"]} '
                                     "comparable eBay listings."
                                 )

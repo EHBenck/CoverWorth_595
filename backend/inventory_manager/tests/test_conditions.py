@@ -3,6 +3,8 @@ from inventory_manager.pipeline.ebay_client import parse_listings
 from inventory_manager.pipeline.poc_valuation import estimate
 from decimal import Decimal
 from inventory_manager.pipeline.schemas import Listing
+from unittest.mock import patch
+from inventory_manager.pipeline.ebay_client import fetch_ebay_item_specifics
 
 
 class EbayConditionTests(TestCase):
@@ -75,3 +77,28 @@ class EbayConditionTests(TestCase):
         self.assertEqual(result["comparables"], new_mice)
         self.assertEqual(result["n"], 3)
         self.assertEqual(result["estimate"], 14.49)
+
+    @patch("inventory_manager.pipeline.ebay_client.requests.get")
+    def test_item_specifics_reads_battery_and_normalizes_condition(self, mock_get):
+        mock_get.return_value.json.return_value = {
+            "conditionId": "3000",
+            "localizedAspects": [
+                {"name": "Brand", "value": "DEWALT"},
+                {"name": "Model", "value": "DCD771"},
+                {"name": "MPN", "value": "none"},
+                {"name": "Battery Included", "value": "No"},
+            ],
+        }
+
+        result = fetch_ebay_item_specifics(
+            "v1|840136262516|0", access_token="mock-token"
+        )
+
+        self.assertEqual(result["brand"], "DEWALT")
+        self.assertEqual(result["model"], "DCD771")
+        self.assertIsNone(result["mpn"])
+        self.assertEqual(result["condition"], "used")
+        self.assertEqual(result["battery_included"], "no")
+        self.assertTrue(
+            mock_get.call_args.args[0].endswith("/v1%7C840136262516%7C0")
+        )

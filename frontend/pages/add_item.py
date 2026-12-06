@@ -359,7 +359,7 @@ async def add_item_page(
 
                         model_input = (
                             ui.input(
-                                label="Model Number"
+                                label="Model"
                             )
                             .props("outlined")
                             .classes("form-control w-full")

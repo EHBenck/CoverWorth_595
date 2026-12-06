@@ -7,14 +7,14 @@ from .schemas import Listing
 from .conditions import CONDITION_MAP 
 from .ebay_client import load
 from .review_candidates import RULES, classify_configuration, classify_listing
-from .comparables import has_specific_identity, select_name_matches
+from .comparables import has_specific_identity, select_name_matches, deduplicate_comparables
 
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "raw"
 GROUND_TRUTH = Path(__file__).parents[1] / "ground_truth" / "ground_truth.csv"
 EXCLUDE = ("case", "cover", "charger", "for parts", "box only", "screen protector")
 MIN_COMPARABLES = 3
 
-def estimate(rows, query, want_condition="used", *, configuration=None, item_name=None, brand="", model_number="",):
+def select_comparables(rows, query, want_condition="used", *, configuration=None, item_name=None, brand="", model_number="",):
     normalized_query = " ".join(query.lower().split())
     normalized_item_name = " ".join((item_name or query).lower().split())
     catalog_item = next(
@@ -64,6 +64,10 @@ def estimate(rows, query, want_condition="used", *, configuration=None, item_nam
             brand=brand,
             model_number=model_number,
         )
+    return kept, needs_item_details
+
+def summarize_comparables(kept, query, want_condition="used", needs_item_details=False):
+    kept = deduplicate_comparables(kept)
     if len(kept) >= 5:
         prices = pd.Series(float(row.price) for row in kept)
         q1, q3 = prices.quantile([0.25, 0.75])
@@ -72,8 +76,13 @@ def estimate(rows, query, want_condition="used", *, configuration=None, item_nam
             row for row in kept
             if q1 - fence <= float(row.price) <= q3 + fence
         ]
-    if len(kept) < MIN_COMPARABLES:
-        if needs_item_details:
+    sellers = {row.seller_username.strip().casefold() for row in kept}
+    single_seller = len(kept) >= MIN_COMPARABLES and len(sellers) == 1 and "" not in sellers
+
+    if len(kept) < MIN_COMPARABLES or single_seller:
+        if single_seller:
+            message = "All matching listings are from one seller. At least two sellers are needed."
+        elif needs_item_details:
             message = "Add a brand and model number, or enter a more specific item name."
         else:
             count = len(kept)
@@ -98,6 +107,19 @@ def estimate(rows, query, want_condition="used", *, configuration=None, item_nam
     conf = "high" if len(kept) >= 15 and spread < 0.4 else "medium" if len(kept) >= 5 else "low"
     return {"query": query, "estimate": round(med, 2), "low": round(q1, 2), "high": round(q3, 2), "n": len(kept), "confidence": conf, "comparables": kept,}
 
+
+def estimate(
+    rows, query, want_condition="used", *,
+    configuration=None, item_name=None, brand="", model_number="",
+):
+    kept, needs_item_details = select_comparables(
+        rows, query, want_condition,
+        configuration=configuration, item_name=item_name,
+        brand=brand, model_number=model_number,
+    )
+    return summarize_comparables(
+        kept, query, want_condition, needs_item_details=needs_item_details,
+    )
 if __name__ == "__main__":
     path = FIXTURES / "ebay_iphone13.json"
 
