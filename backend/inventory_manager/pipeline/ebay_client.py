@@ -7,6 +7,7 @@ import os
 import time
 from pathlib import Path
 from dotenv import load_dotenv
+from urllib.parse import quote
 
 # Automatically load credentials from backend/.env
 ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
@@ -27,7 +28,8 @@ def parse_listings(data):
                 price=Decimal(price["value"]),
                 condition=CONDITION_MAP.get(s.get("conditionId")),
                 listing_id=s.get("itemId", ""),
-                url=s.get("itemWebUrl", "")
+                url=s.get("itemWebUrl", ""),
+                short_description=s.get("shortDescription") or "",
             )
         )
     return rows
@@ -81,7 +83,38 @@ def get_ebay_access_token():
 
     return _cached_token
 
-def search_ebay(query, access_token=None, used_only=False):
+def suggest_ebay_categories(query):
+    base = "https://api.ebay.com/commerce/taxonomy/v1"
+    headers = {"Authorization": f"Bearer {get_ebay_access_token()}"}
+    tree = requests.get(
+        f"{base}/get_default_category_tree_id",
+        headers=headers,
+        params={"marketplace_id": "EBAY_US"},
+        timeout=15,
+    )
+    tree.raise_for_status()
+    tree_id = tree.json()["categoryTreeId"]
+
+    response = requests.get(
+        f"{base}/category_tree/{tree_id}/get_category_suggestions",
+        headers=headers,
+        params={"q": query},
+        timeout=30,
+    )
+    response.raise_for_status()
+
+    choices = {}
+    for suggestion in response.json().get("categorySuggestions", [])[:5]:
+        category = suggestion["category"]
+        ancestors = suggestion.get("categoryTreeNodeAncestors", [])
+        parents = sorted(ancestors, key=lambda node: node["categoryTreeNodeLevel"])
+        label = " › ".join(
+            [node["categoryName"] for node in parents] + [category["categoryName"]]
+        )
+        choices[category["categoryId"]] = label
+    return choices
+
+def search_ebay(query, access_token=None, used_only=False, *, include_description=False, category_id=None):
     if access_token is None:
         access_token = get_ebay_access_token()
 
@@ -100,8 +133,48 @@ def search_ebay(query, access_token=None, used_only=False):
             else "buyingOptions:{FIXED_PRICE}"
         ),
     }
+    if category_id is not None:
+        params["category_ids"] = str(category_id)
+
+    if include_description:
+        params["fieldgroups"] = "EXTENDED"
     response = requests.get(url, headers=headers, params=params, timeout=15,)
     response.raise_for_status()
     data = response.json() 
     rows = parse_listings(data)
     return rows
+
+def fetch_ebay_item_specifics(listing_id, access_token=None):
+    if not listing_id:
+        raise ValueError("An eBay listing ID is required.")
+
+    if access_token is None:
+        access_token = get_ebay_access_token()
+
+    encoded_id = quote(listing_id, safe="")
+    response = requests.get(
+        f"https://api.ebay.com/buy/browse/v1/item/{encoded_id}",
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "X-EBAY-C-MARKETPLACE-ID": "EBAY_US",
+        },
+        timeout=5,
+    )
+    response.raise_for_status()
+    item = response.json()
+
+    specifics = {}
+    for aspect in item.get("localizedAspects") or []:
+        name = (aspect.get("name") or "").strip().casefold()
+        value = (aspect.get("value") or "").strip()
+        if name and value and value.casefold() not in {"none", "does not apply", "n/a"}:
+            specifics[name] = value
+
+    battery = specifics.get("battery included", "").casefold()
+    return {
+        "brand": specifics.get("brand"),
+        "model": specifics.get("model"),
+        "mpn": specifics.get("mpn"),
+        "condition": CONDITION_MAP.get(item.get("conditionId")),
+        "battery_included": battery if battery in {"yes", "no"} else "unknown",
+    }

@@ -537,7 +537,7 @@ async def item_detail_page(
                         )
 
                         detail_field(
-                            "Model Number",
+                            "Model",
                             item.get("model_number"),
                         )
 

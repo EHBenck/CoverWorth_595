@@ -493,14 +493,18 @@ class ValuationPersistenceTestCase(TestCase):
         ]
 
         response = self.frontend.post_form(
-            f"/api/item/{self.item.public_id}/valuation/",
+                f"/api/item/{self.item.public_id}/valuation/?ebay_category_id=6001&ebay_category_label=Cars%20%26%20Trucks",
             {},
         )
 
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.json()["comparables"]), 3)
+        self.assertEqual(mock_search.call_args.kwargs["category_id"], "6001")
 
         valuation = ValuationRun.objects.get(item=self.item)
 
+        self.assertEqual(valuation.input_snapshot["ebay_category_id"], "6001")
+        self.assertEqual(valuation.input_snapshot["ebay_category_label"], "Cars & Trucks")
         self.assertEqual(valuation.estimated_amount, Decimal("250.00"))
 
         source = ValuationSourceResult.objects.get(
@@ -518,6 +522,64 @@ class ValuationPersistenceTestCase(TestCase):
 
         self.assertEqual(listing.price, Decimal("200.00"))
         self.assertEqual(listing.url, "https://www.ebay.com/itm/001")
+
+    def test_undo_accepted_valuation_restores_manual_value(self):
+        self.item.manual_value = Decimal("180.00")
+        self.item.save(update_fields=["manual_value"])
+        run = ValuationRun.objects.create(
+            item=self.item,
+            requested_by=self.item.inventory.owner,
+            estimated_amount=Decimal("250.00"),
+            status="success",
+        )
+        url = f"/api/item/{self.item.public_id}/valuation/"
+        payload = {"valuation_run_id": str(run.public_id)}
+
+        accepted = self.frontend.post_json(f"{url}accept/", payload)
+        self.assertEqual(accepted.status_code, 200, accepted.content)
+        self.item.refresh_from_db()
+        self.assertEqual(self.item.effective_value, Decimal("250.00"))
+
+        undone = self.frontend.post_form(f"{url}undo/", payload)
+        self.assertEqual(undone.status_code, 200, undone.content)
+        self.item.refresh_from_db()
+        self.assertEqual(self.item.effective_value, Decimal("180.00"))
+        self.assertIsNone(self.item.valuation_undo_snapshot)
+        self.assertTrue(ValuationRun.objects.filter(pk=run.pk).exists())
+
+        repeated = self.frontend.post_form(f"{url}undo/", payload)
+        self.assertEqual(repeated.status_code, 409)
+        
+    def test_undo_restores_previous_estimate_and_category(self):
+        url = f"/api/item/{self.item.public_id}/valuation/"
+        runs = []
+        for amount, category in [
+            ("180.00", "Scanners"),
+            ("250.00", "Other Printer & Scanner Accs"),
+        ]:
+            run = ValuationRun.objects.create(
+                item=self.item,
+                requested_by=self.item.inventory.owner,
+                estimated_amount=Decimal(amount),
+                status="success",
+                input_snapshot={"ebay_category_label": category},
+            )
+            response = self.frontend.post_json(
+                f"{url}accept/", {"valuation_run_id": str(run.public_id)}
+            )
+            self.assertEqual(response.status_code, 200, response.content)
+            runs.append(run)
+
+        response = self.frontend.post_form(
+            f"{url}undo/", {"valuation_run_id": str(runs[1].public_id)}
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+
+        items = self.frontend.get("/api/items/").json()["items"]
+        item = next(row for row in items if row["public_id"] == str(self.item.public_id))
+        self.assertEqual(item["effective_value"], "180.00")
+        self.assertEqual(item["accepted_ebay_category"], "Scanners")
+        self.assertIsNone(item["undo_valuation_run_id"])
 
     def test_valuation_history_returns_saved_evidence(self):
         valuation = ValuationRun.objects.create(

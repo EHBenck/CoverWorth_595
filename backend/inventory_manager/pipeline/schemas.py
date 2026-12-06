@@ -8,3 +8,4 @@ class Listing:
     condition: str | None
     listing_id: str = ""
     url: str = ""
+    short_description: str = ""

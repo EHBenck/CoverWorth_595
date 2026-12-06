@@ -306,7 +306,7 @@ async def edit_item_page(item_id: str):
                         ).props("outlined").classes("form-control w-full")
 
                         model_input = ui.input(
-                            label="Model Number",
+                            label="Model",
                             value=item.get("model_number") or "",
                         ).props("outlined").classes("form-control w-full")
 

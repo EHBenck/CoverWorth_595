@@ -362,6 +362,15 @@ class Item(models.Model):
         null=True,
     )
 
+    accepted_valuation_run = models.ForeignKey(
+        "ValuationRun",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    valuation_undo_snapshot = models.JSONField(null=True, blank=True)
+
     manual_value = models.DecimalField(
         max_digits=12,
         decimal_places=2,
