@@ -368,13 +368,13 @@ def raise_for_backend_error(response):
         response=response,
     )
 
-def fetch_ebay_categories(query, cookies):
+def fetch_ebay_categories(query, cookies, mode="suggest"):
     if not cookies:
         raise SessionExpired()
 
     response = authenticated_session(cookies).get(
         f"{BACKEND_URL}/api/valuation/category-suggestions/",
-        params={"q": query},
+        params={"q": query, "mode": mode},
         timeout=60,
     )
     raise_for_backend_error(response)
@@ -417,6 +417,20 @@ def fetch_valuation_history(item_id, cookies):
 
     raise_for_backend_error(response)
 
+    return response.json()
+
+def exclude_live_comparable(item_id, run_id, listing_id, cookies):
+    if not cookies:
+        raise SessionExpired()
+
+    session = authenticated_session(cookies)
+    response = session.post(
+        f"{BACKEND_URL}/api/item/{item_id}/valuation/exclude/",
+        headers=csrf_headers(session),
+        data={"valuation_run_id": run_id, "listing_id": listing_id},
+        timeout=15,
+    )
+    raise_for_backend_error(response)
     return response.json()
 
 def accept_live_valuation(item_id, valuation_run_id, cookies):
@@ -535,30 +549,35 @@ async def valuations_page():
         with ui.dialog() as dialog, ui.card().classes("w-[540px] max-w-full p-5 gap-3"):
             ui.label("Smart Search").classes("text-lg font-semibold")
             ui.label(item["name"])
-            product_type = ui.input(
-                label="Item to look up",
-                value=item["name"],
-            ).classes("w-full")
-            category = ui.select({}, label="eBay search category").classes("w-full")
+            async def find_categories(mode="suggest"):
+                field = category_query if mode == "browse" else product_type
+                query = (field.value or "").strip()
 
-            async def find_categories():
-                query = (product_type.value or "").strip()
+                if mode == "browse" and len(query) < 2:
+                    ui.notify("Enter at least two characters.", type="warning")
+                    return
                 if not query:
                     ui.notify("Enter an item to look up.", type="warning")
                     return
-
+                
+                common_category.set_value(None)
+                common_category.set_value(None)
                 category.set_options({}, value=None)
                 find_button.disable()
+                browse_button.disable()
                 try:
                     cookies = app.storage.user.get("auth_cookies")
-                    choices = await run.io_bound(fetch_ebay_categories, query, cookies)
+                    choices = await run.io_bound(
+                        fetch_ebay_categories, query, cookies, mode
+                    )
                     category.set_options(choices, value=None)
                     if not choices:
-                        ui.notify("No categories found. Try a more specific item name.")
+                        ui.notify("No categories found. Try a different search.")
                 except Exception as error:
                     ui.notify(action_failed(error), type="negative")
                 finally:
                     find_button.enable()
+                    browse_button.enable()
 
             async def search_again():
                 if not category.value:
@@ -571,10 +590,51 @@ async def valuations_page():
                     category_label=category.options[category.value],
                 )
 
-            find_button = ui.button("Find categories", on_click=find_categories)
+            async def browse_categories():
+                await find_categories(mode="browse")
+
+            def choose_common_category(event):
+                if event.value:
+                    category.set_options(
+                        {event.value: common_category.options[event.value]},
+                        value=event.value,
+                    )
+
+            common_category = ui.select(
+                {},
+                label="Common eBay categories",
+                on_change=choose_common_category,
+            ).classes("w-full")
+
+            category_query = ui.input(
+                label="Search by eBay category name",
+                placeholder="e.g. Cars & Trucks",
+            ).classes("w-full")
+            browse_button = ui.button("Browse categories", on_click=browse_categories)
+
+            product_type = ui.input(
+                label="Get suggestions for an item",
+                value=item["name"],
+            ).classes("w-full")
+            find_button = ui.button("Suggest categories", on_click=find_categories)
+
+            category = ui.select({}, label="Choose an eBay category").classes("w-full")
+
             with ui.row().classes("w-full justify-end"):
                 ui.button("Cancel", on_click=dialog.close).props("flat")
                 ui.button("Search again", on_click=search_again)
+
+            async def load_common_categories():
+                try:
+                    cookies = app.storage.user.get("auth_cookies")
+                    choices = await run.io_bound(
+                        fetch_ebay_categories, "", cookies, "common"
+                    )
+                    common_category.set_options(choices)
+                except Exception as error:
+                    ui.notify(action_failed(error), type="negative")
+
+            ui.timer(0.1, load_common_categories, once=True)
 
         dialog.open()
 
@@ -618,6 +678,7 @@ async def valuations_page():
             ui.notify(result.get("message") or NOT_ENOUGH_COMPARABLES, type="warning")
 
         live_valuation["result"] = result
+        live_valuation["comparables_open"] = False
         live_valuation["photo_url"] = item.get("primary_photo_url") or None
         # A fetched estimate is a preview. Saved values change only after Accept.
         valuation_preview.refresh()
@@ -740,7 +801,35 @@ async def valuations_page():
 
         ui.navigate.reload()
 
+    async def exclude_comparable(preview, listing_id):
+        if live_valuation.get("busy") or live_valuation["result"] is not preview:
+            return
+
+        live_valuation["busy"] = True
+        try:
+            revised = await run.io_bound(
+                exclude_live_comparable,
+                preview["item_id"],
+                preview["valuation_run_id"],
+                listing_id,
+                app.storage.user.get("auth_cookies"),
+            )
+        except SessionExpired:
+            end_session()
+        except requests.RequestException as error:
+            ui.notify(f"Could not exclude the listing. {action_failed(error)}", type="negative")
+        else:
+            if live_valuation["result"] is preview:
+                live_valuation["result"] = revised
+                live_valuation["comparables_open"] = True
+                valuation_preview.refresh()
+        finally:
+            live_valuation["busy"] = False
+
     async def accept_valuation():
+        if live_valuation.get("busy"):
+            return
+
         result = live_valuation["result"]
 
         if not result or not result.get("valuation_run_id"):
@@ -752,6 +841,7 @@ async def valuations_page():
 
         item_id = result["item_id"]
         valuation_run_id = result["valuation_run_id"]
+        live_valuation["busy"] = True
 
         try:
             cookies = app.storage.user.get("auth_cookies")
@@ -773,6 +863,9 @@ async def valuations_page():
                 type="negative",
             )
             return
+
+        finally:
+            live_valuation["busy"] = False
 
         if saved.get("success"):
             for item in inventory_items:
@@ -1331,14 +1424,22 @@ async def valuations_page():
                                 "text-sm font-semibold"
                             )
                             
-                        if result and result.get("estimate") is not None and result.get("comparables"):
-                            with ui.expansion("View comparable listings").classes("w-full").mark("valuation-preview-comparables"):
+                        if result and result.get("comparables"):
+                            with ui.expansion(
+                                "View comparable listings",
+                                value=live_valuation.get("comparables_open", False),
+                            ).classes("w-full").mark("valuation-preview-comparables"):
                                 for listing in result["comparables"]:
                                     with ui.row().classes("w-full justify-between items-start"):
                                         ui.label(listing["title"]).classes("flex-1")
                                         ui.label(f'${listing["price"]:,.2f}')
+                                        if result.get("valuation_run_id") and listing.get("listing_id"):
+                                            ui.button(
+                                                "Exclude",
+                                                on_click=lambda preview=result, listing_id=listing["listing_id"]: exclude_comparable(preview, listing_id),
+                                            ).props("flat dense no-caps") 
                                     if listing.get("url"):
-                                        ui.link("View on eBay", listing["url"], new_tab=True)
+                                        ui.link("View on eBay", listing["url"], new_tab=True)               
 
 
                     # Divider

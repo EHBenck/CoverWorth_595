@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from dotenv import load_dotenv
 from urllib.parse import quote
+from functools import lru_cache
 
 # Automatically load credentials from backend/.env
 ENV_PATH = Path(__file__).resolve().parents[2] / ".env"
@@ -114,6 +115,92 @@ def suggest_ebay_categories(query):
             [node["categoryName"] for node in parents] + [category["categoryName"]]
         )
         choices[category["categoryId"]] = label
+    return choices
+
+@lru_cache(maxsize=2)
+def fetch_ebay_category_catalog(*, tree_id=None):
+    base = "https://api.ebay.com/commerce/taxonomy/v1"
+    headers = {
+        "Authorization": f"Bearer {get_ebay_access_token()}",
+        "Accept-Encoding": "gzip",
+    }
+    if tree_id is None:
+        tree = requests.get(
+            f"{base}/get_default_category_tree_id",
+            headers=headers,
+            params={"marketplace_id": "EBAY_US"},
+            timeout=15,
+        )
+        tree.raise_for_status()
+        tree_id = tree.json()["categoryTreeId"]
+
+    response = requests.get(
+        f"{base}/category_tree/{tree_id}",
+        headers=headers,
+        timeout=30,
+    )
+    response.raise_for_status()
+
+    choices = {}
+
+    def add_category(node, parents):
+        category = node["category"]
+        path = (*parents, category["categoryName"])
+        choices[category["categoryId"]] = " › ".join(path)
+
+        for child in node.get("childCategoryTreeNodes", []):
+            add_category(child, path)
+
+    root = response.json()["rootCategoryNode"]
+    for node in root.get("childCategoryTreeNodes", []):
+        add_category(node, ())
+
+    return choices
+
+def search_ebay_category_catalog(query):
+    query = query.strip().casefold()
+    if len(query) < 2:
+        return {}
+
+    choices = {
+        **fetch_ebay_category_catalog(),
+        **fetch_ebay_category_catalog(tree_id="100"),
+    }
+    matches = [
+        (category_id, path)
+        for category_id, path in choices.items()
+        if query in path.casefold()
+    ]
+    matches.sort(key=lambda match: (
+        query not in match[1].rsplit(" › ", 1)[-1].casefold(),
+        match[1].count(" › "),
+        match[1].casefold(),
+    ))
+    return dict(matches[:25])
+
+def get_common_ebay_categories():
+    names = (
+        "Business & Industrial",
+        "Cameras & Photo",
+        "Clothing, Shoes & Accessories",
+        "Computers/Tablets & Networking",
+        "Consumer Electronics",
+        "Home & Garden",
+        "Musical Instruments & Gear",
+        "Sporting Goods",
+        "Toys & Hobbies",
+    )
+
+    us_categories = fetch_ebay_category_catalog()
+    ids_by_path = {path: category_id for category_id, path in us_categories.items()}
+    motors_categories = fetch_ebay_category_catalog(tree_id="100")
+
+    choices = {"6001": motors_categories["6001"]}
+    for name in names:
+        category_id = ids_by_path.get(name)
+        if category_id is not None:
+            choices[category_id] = name
+
     return choices
 
 def search_ebay(query, access_token=None, used_only=False, *, include_description=False, category_id=None):
