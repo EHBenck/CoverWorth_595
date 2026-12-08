@@ -4,7 +4,8 @@ Usage: python backend/manage.py seed_demo [--reset]
 The command never contacts eBay or writes to another user's inventories.
 """
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timezone, timedelta
+from django.utils.timezone import localdate
 from decimal import Decimal
 import os
 import secrets
@@ -27,6 +28,7 @@ from myapp.models import (
     ValuationRun,
     ValuationStatus,
     ValuationType,
+    InventoryValueSnapshot
 )
 
 DEMO_USERNAME = "coverworth_demo"
@@ -253,6 +255,25 @@ class Command(BaseCommand):
                             Location, demo_id("location", slug, key), "inventory", inventory,
                             {"name": name, "parent": locations.get(parent_key), "archived_at": None},
                         )
+                        
+                    last_month_end = localdate().replace(day=1) - timedelta(days=1)
+                    demo_purchase = sum(
+                        Decimal(item["purchase_amount"]) for item in spec["items"]
+                    )
+                    demo_estimated = sum(
+                        Decimal(item.get("manual_value", item["purchase_amount"]))
+                        for item in spec["items"]
+                    )
+
+                    InventoryValueSnapshot.objects.get_or_create(
+                        inventory=inventory,
+                        month_end=last_month_end,
+                        defaults={
+                            "estimated_value": (demo_estimated * Decimal("1.10")).quantize(Decimal("0.01")),
+                            "purchase_value": (demo_purchase * Decimal("0.90")).quantize(Decimal("0.01")),
+                        },
+                    )
+
                     for item_data in spec["items"]:
                         values = {
                             "name": item_data["name"],

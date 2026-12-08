@@ -163,7 +163,7 @@ def stat_card(
     value: str,
     icon: str,
     icon_color: str = "text-blue-600",
-    change_text: str | None = None,
+    change_pct: float | None = None,
 ) -> None:
 
     with ui.card().classes(
@@ -180,14 +180,20 @@ def stat_card(
 
                 ui.label(title).classes("stat-label")
 
-                if change_text:
+                if change_pct is not None:
+                    if change_pct < 0:
+                        trend_icon, trend_color = "trending_down", "bg-red-50 text-red-700"
+                    elif change_pct > 0:
+                        trend_icon, trend_color = "trending_up", "bg-green-50 text-green-700"
+                    else:
+                        trend_icon, trend_color = "trending_flat", "bg-gray-100 text-gray-700"
+
+                    change_label = f"{change_pct:+.1f}%" if change_pct else "0.0%"
                     with ui.row().classes(
-                        "items-center gap-1 "
-                        "bg-green-50 text-green-700 "
-                        "px-3 py-1 rounded-full"
+                        f"items-center gap-1 px-3 py-1 rounded-full {trend_color}"
                     ):
-                        ui.icon("trending_up").classes("text-sm")
-                        ui.label(change_text).classes(
+                        ui.icon(trend_icon).classes("text-sm")
+                        ui.label(f"{change_label} vs. last month-end").classes(
                             "text-xs font-medium"
                         )
 
@@ -571,21 +577,16 @@ async def dashboard_page():
 
             stat_card(
                 title="Estimated Value",
-                value=(
-                    f'${dashboard_data["estimated_value"]:,.2f}'
-                ),
-                icon="trending_up",
-                icon_color="text-green-600",
-                change_text="+12% from last month",
+                value=f'${dashboard_data["estimated_value"]:,.2f}',
+                icon="payments",
+                change_pct=dashboard_data.get("estimated_value_change_pct"),
             )
 
             stat_card(
                 title="Purchase Value",
-                value=(
-                    f'${dashboard_data["purchase_value"]:,.2f}'
-                ),
+                value=f'${dashboard_data["purchase_value"]:,.2f}',
                 icon="sell",
-                change_text="+8% from last month",
+                change_pct=dashboard_data.get("purchase_value_change_pct"),
             )
 
         # ----------------------------------------------------------

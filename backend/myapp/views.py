@@ -27,7 +27,7 @@ from django.views.decorators.csrf import ensure_csrf_cookie
 from django.views.decorators.http import require_http_methods, require_POST, require_GET
 
 from myapp.forms import ItemForm
-from myapp.models import Inventory, Item, Location, ValuationRun, ValuationSourceResult, ComparableListing, Category, AttachmentType, Attachment
+from myapp.models import Inventory, Item, Location, ValuationRun, ValuationSourceResult, ValuationSourceResult, ComparableListing, Category, AttachmentType, Attachment, InventoryValueSnapshot
 from .reports.csv import build_csv_report
 from .reports.pdf import build_pdf_report
 
@@ -37,6 +37,7 @@ from inventory_manager.pipeline.comparables import normalize_title, select_secti
 import logging
 from django.conf import settings
 from inventory_manager.pipeline.ml_comparables import select_ml_comparables, load_comparable_model
+from datetime import timedelta
 from inventory_manager.pipeline.schemas import Listing
 
 def _attachment_file_url(attachment):
@@ -833,11 +834,28 @@ def dashboard_summary(request):
         )
     ]
 
+    last_month_end = timezone.localdate().replace(day=1) - timedelta(days=1)
+    baseline = InventoryValueSnapshot.objects.filter(
+        inventory=user_inventory,
+        month_end=last_month_end,
+    ).first()
+
+    def percent_change(current, previous):
+        if previous is None or previous == 0:
+            return None
+        return float(round((current - previous) / previous * 100, 1))
+    
     payload = {
         "summary": {
             "total_items": total_items,
             "estimated_value": float(estimated_value),
             "purchase_value": float(purchase_value),
+            "estimated_value_change_pct": percent_change(
+                estimated_value, baseline.estimated_value if baseline else None
+            ),
+            "purchase_value_change_pct": percent_change(
+                purchase_value, baseline.purchase_value if baseline else None
+            ),
             "items_needing_attention": items.filter(
                 valuation_date__isnull=True
             ).count(),
