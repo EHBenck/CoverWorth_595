@@ -97,6 +97,7 @@ urlpatterns = [
     path("api/item/<uuid:item_id>/valuation/accept/", views.accept_valuation_api, name="accept_valuation_api"),
     path("api/item/<uuid:item_id>/valuation/undo/", views.undo_valuation_api, name="undo-valuation-api"),
     path("api/item/<uuid:item_id>/valuation/history/", views.item_valuation_history_api, name="item-valuation-history-api"),
+    path("api/item/<uuid:item_id>/valuation/exclude/", views.exclude_valuation_comparable_api, name="exclude-valuation-comparable-api"),
     path("api/valuation/category-suggestions/", views.ebay_category_suggestions_api),
     path("api/inventories/<uuid:inventory_id>/", views.update_inventory_api, name="update-inventory-api"),
     path("api/inventories/<uuid:inventory_id>/archive/", views.archive_inventory_api, name="archive-inventory-api"),
