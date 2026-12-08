@@ -130,6 +130,8 @@ class FreshDatabaseTestCase(TestCase):
                 "total_items": 0,
                 "estimated_value": 0.0,
                 "purchase_value": 0.0,
+                "estimated_value_change_pct": None,
+                "purchase_value_change_pct": None,
                 "items_needing_attention": 0,
             },
         )
