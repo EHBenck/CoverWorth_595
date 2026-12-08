@@ -33,6 +33,7 @@ from myapp.models import (
 )
 from inventory_manager.pipeline.schemas import Listing
 from django.test import override_settings
+from myapp.views import _recalculate_valuation_preview
 
 User = get_user_model()
 
@@ -446,6 +447,53 @@ class BasicApiErrorTestCase(TestCase):
         self.assertEqual(self.owner.get("/api/dashboard/").status_code, 401)
 
 class ValuationPersistenceTestCase(TestCase):
+    @patch("myapp.views.search_ebay")
+    def test_excluding_a_comparable_recalculates_without_changing_item_value(
+        self, mock_search
+    ):
+        mock_search.return_value = [
+            Listing(
+                "Apple iPhone 13 128GB Unlocked",
+                Decimal(price),
+                "used",
+                f"test-{index}",
+            )
+            for index, price in enumerate(("200", "250", "300", "350"), start=1)
+        ]
+        url = f"/api/item/{self.item.public_id}/valuation/"
+        preview = self.frontend.post_form(url, {})
+        self.assertEqual(preview.status_code, 200, preview.content)
+        original = preview.json()
+        self.assertEqual(original["estimate"], 275)
+
+        response = self.frontend.post_form(f"{url}exclude/", {
+            "valuation_run_id": original["valuation_run_id"],
+            "listing_id": "test-4",
+        })
+        self.assertEqual(response.status_code, 200, response.content)
+        revised = response.json()
+        self.assertEqual(revised["estimate"], 250)
+        self.assertEqual(revised["sample_count"], 3)
+        self.assertNotEqual(revised["valuation_run_id"], original["valuation_run_id"])
+        self.assertNotIn("test-4", [row["listing_id"] for row in revised["comparables"]])
+
+        response = self.frontend.post_form(f"{url}exclude/", {
+            "valuation_run_id": revised["valuation_run_id"],
+            "listing_id": "test-3",
+        })
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["sample_count"], 2)
+        self.assertIsNone(response.json()["estimate"])
+        self.assertIsNone(response.json()["valuation_run_id"])
+
+        self.item.refresh_from_db()
+        self.assertIsNone(self.item.current_estimated_amount)
+        self.assertEqual(
+            ValuationRun.objects.get(public_id=original["valuation_run_id"]).sample_count,
+            4,
+        )
+        self.assertEqual(mock_search.call_count, 1)
+
     @override_settings(VALUATION_ML_FALLBACK_ENABLED=True)
     @patch("myapp.views.select_ml_comparables")
     @patch("myapp.views.search_ebay")
@@ -547,6 +595,8 @@ class ValuationPersistenceTestCase(TestCase):
                 condition="used",
                 listing_id="test-001",
                 url="https://www.ebay.com/itm/001",
+                seller_username="phone-shop",
+                image_url="https://example.com/phone.jpg",
             ),
             Listing(
                 title="Apple iPhone 13 128GB Unlocked",
@@ -594,6 +644,12 @@ class ValuationPersistenceTestCase(TestCase):
 
         self.assertEqual(listing.price, Decimal("200.00"))
         self.assertEqual(listing.url, "https://www.ebay.com/itm/001")
+        self.assertEqual(listing.metadata["seller_username"], "phone-shop")
+        self.assertEqual(listing.metadata["image_url"], "https://example.com/phone.jpg")
+
+        revised = _recalculate_valuation_preview(valuation, {"test-001"})
+        self.assertEqual(revised["n"], 2)
+        self.assertIsNone(revised["estimate"])
 
     def test_undo_accepted_valuation_restores_manual_value(self):
         self.item.manual_value = Decimal("180.00")

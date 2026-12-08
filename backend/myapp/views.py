@@ -1,6 +1,7 @@
 import json
 from decimal import Decimal
 from time import sleep
+from unittest import result
 from uuid import UUID
 
 import requests
@@ -30,13 +31,14 @@ from myapp.models import Inventory, Item, Location, ValuationRun, ValuationSourc
 from .reports.csv import build_csv_report
 from .reports.pdf import build_pdf_report
 
-from inventory_manager.pipeline.ebay_client import search_ebay, suggest_ebay_categories
+from inventory_manager.pipeline.ebay_client import search_ebay, search_ebay_category_catalog, suggest_ebay_categories, get_common_ebay_categories
 from inventory_manager.pipeline.poc_valuation import estimate, summarize_comparables
 from inventory_manager.pipeline.comparables import normalize_title, select_sectional_fallback
 import logging
 from django.conf import settings
 from inventory_manager.pipeline.ml_comparables import select_ml_comparables, load_comparable_model
 from datetime import timedelta
+from inventory_manager.pipeline.schemas import Listing
 
 def _attachment_file_url(attachment):
     """Keep private storage paths out of API responses."""
@@ -1937,16 +1939,106 @@ def ebay_category_suggestions_api(request):
     if not request.user.is_authenticated:
         return JsonResponse({"error": "Authentication required."}, status=401)
 
+    mode = request.GET.get("mode")
     query = request.GET.get("q", "").strip()
-    if not query:
+    if mode != "common" and not query:
         return JsonResponse({"error": "Enter a product type."}, status=400)
 
     try:
-        choices = suggest_ebay_categories(query)
+        if mode == "common":
+            choices = get_common_ebay_categories()
+        elif mode == "browse":
+            choices = search_ebay_category_catalog(query)
+        else:
+            choices = suggest_ebay_categories(query)
     except (requests.exceptions.RequestException, RuntimeError, ValueError, KeyError):
         return JsonResponse({"error": "Unable to load eBay categories."}, status=502)
 
     return JsonResponse({"categories": choices})
+
+@transaction.atomic
+def _save_valuation_preview(*, item, user, result, results_found, snapshot):
+    valuation_run = None
+    if result["estimate"] is not None:
+            valuation_run = ValuationRun.objects.create(
+                item=item,
+                requested_by=user,
+                valuation_type="automated",
+                status="success",
+                estimated_amount=Decimal(str(result["estimate"])),
+                currency="USD",
+                range_low=(
+                    Decimal(str(result["low"]))
+                    if result.get("low") is not None
+                    else None
+                ),
+                range_high=(
+                    Decimal(str(result["high"]))
+                    if result.get("high") is not None
+                    else None
+                ),
+                sample_count=result["n"],
+                algorithm_version="poc_v1",
+                input_snapshot=snapshot,
+                started_at=timezone.now(),
+                completed_at=timezone.now(),
+            )
+            source_result = ValuationSourceResult.objects.create(
+            valuation_run=valuation_run,
+            source="ebay",
+            status="success",
+            results_found=results_found,
+            results_used=result["n"],
+            source_estimate=Decimal(str(result["estimate"])),
+            currency="USD",
+            )
+    
+            for listing in result["comparables"]:
+                ComparableListing.objects.create(
+                source_result=source_result,
+                external_listing_id=listing.listing_id,
+                url=listing.url,
+                title=listing.title,
+                price=listing.price,
+                currency="USD",
+                condition_normalized=listing.condition or "",
+                included_in_estimate=True,
+                metadata={
+                    "seller_username": listing.seller_username,
+                    "image_url": listing.image_url,
+                },
+            )
+    return valuation_run
+
+def _valuation_preview_response(item, query, result, valuation_run):
+      return JsonResponse({
+            "item_id": str(item.public_id),
+            "item_name": item.name,
+            "query": query,
+            "estimate": result["estimate"],
+            "range_low": result.get("low"),
+            "range_high": result.get("high"),
+            "comparables": [
+                {
+                    "title": listing.title,
+                    "price": float(listing.price),
+                    "url": listing.url,
+                    "listing_id": listing.listing_id,
+                    "condition": listing.condition or "",
+                }
+                for listing in result["comparables"]
+            ],
+            "sample_count": result["n"],
+            "confidence": result["confidence"],
+            "source": "ebay",
+            "currency": "USD",
+            "valuation_run_id": (
+                str(valuation_run.public_id)
+                if valuation_run is not None
+                else None
+            ),
+            "message": result.get("message"),
+        })
 
 @require_POST
 def item_valuation_api(request, item_id):
@@ -2047,92 +2139,98 @@ def item_valuation_api(request, item_id):
                 )
             elif ml_result["n"] > result["n"]:
                 result = ml_result
-                
-    valuation_run = None
 
-    if result["estimate"] is not None:
-        valuation_run = ValuationRun.objects.create(
-            item=item,
-            requested_by=request.user,
-            valuation_type="automated",
-            status="success",
-            estimated_amount=Decimal(str(result["estimate"])),
-            currency="USD",
-            range_low=(
-                Decimal(str(result["low"]))
-                if result.get("low") is not None
-                else None
-            ),
-            range_high=(
-                Decimal(str(result["high"]))
-                if result.get("high") is not None
-                else None
-            ),
-            sample_count=result["n"],
-            algorithm_version="poc_v1",
-            input_snapshot={
-                "query": query,
-                "condition": condition,
-                "source": "ebay",
-                "confidence": result["confidence"],
-                "ebay_category_id": category_id or None,
-                "ebay_category_label": (category_label or None) if category_id else None,
-                "matching_method": result.get("matching_method", "rules"),
-                "model_version": result.get("model_version"),
-            },
-            started_at=timezone.now(),
-            completed_at=timezone.now(),
-        )
-        source_result = ValuationSourceResult.objects.create(
-        valuation_run=valuation_run,
-        source="ebay",
-        status="success",
+    valuation_run = _save_valuation_preview(
+        item=item,
+        user=request.user,
+        result=result,
         results_found=len(rows),
-        results_used=result["n"],
-        source_estimate=Decimal(str(result["estimate"])),
-        currency="USD",
-        )
+        snapshot={
+            "query": query,
+            "condition": condition,
+            "source": "ebay",
+            "confidence": result["confidence"],
+            "ebay_category_id": category_id or None,
+            "ebay_category_label": (category_label or None) if category_id else None,
+            "matching_method": result.get("matching_method", "rules"),
+            "model_version": result.get("model_version"),
+        },
+    )
+    return _valuation_preview_response(item, query, result, valuation_run)
 
-        for listing in result["comparables"]:
-            ComparableListing.objects.create(
-            source_result=source_result,
-            external_listing_id=listing.listing_id,
-            url=listing.url,
+def _recalculate_valuation_preview(valuation_run, excluded_ids):
+    saved_listings = ComparableListing.objects.filter(
+        source_result__valuation_run=valuation_run,
+        included_in_estimate=True,
+        price__isnull=False,
+    ).exclude(external_listing_id__in=excluded_ids).order_by("pk")
+
+    rows = [
+        Listing(
             title=listing.title,
             price=listing.price,
-            currency="USD",
-            condition_normalized=listing.condition or "",
-            included_in_estimate=True,
+            condition=listing.condition_normalized,
+            listing_id=listing.external_listing_id,
+            url=listing.url,
+            seller_username=listing.metadata.get("seller_username", ""),
+            image_url=listing.metadata.get("image_url", ""),
         )
+        for listing in saved_listings
+    ]
 
-    return JsonResponse({
-        "item_id": str(item.public_id),
-        "item_name": item.name,
-        "query": query,
-        "estimate": result["estimate"],
-        "range_low": result.get("low"),
-        "range_high": result.get("high"),
-        "comparables": [
-            {
-                "title": listing.title,
-                "price": float(listing.price),
-                "url": listing.url,
-                "listing_id": listing.listing_id,
-                "condition": listing.condition or "",
-            }
-            for listing in result["comparables"]
-        ],
-        "sample_count": result["n"],
+    snapshot = valuation_run.input_snapshot
+    return summarize_comparables(
+        rows,
+        snapshot.get("query", valuation_run.item.name),
+        want_condition=snapshot.get("condition", "used"),
+    )
+
+@require_POST
+def exclude_valuation_comparable_api(request, item_id):
+    if not request.user.is_authenticated:
+        return JsonResponse({"error": "Authentication required."}, status=401)
+
+    try:
+        run_id = UUID(request.POST.get("valuation_run_id", ""))
+    except ValueError:
+        return JsonResponse({"error": "Invalid valuation run ID."}, status=400)
+
+    run = ValuationRun.objects.select_related("item").filter(
+        public_id=run_id,
+        item__public_id=item_id,
+        item__inventory__owner=request.user,
+        item__archived_at__isnull=True,
+        item__inventory__archived_at__isnull=True,
+        status="success",
+    ).first()
+    if run is None:
+        return JsonResponse({"error": "Valuation not found."}, status=404)
+
+    listing_id = request.POST.get("listing_id", "").strip()
+    listings = ComparableListing.objects.filter(
+        source_result__valuation_run=run,
+        included_in_estimate=True,
+    )
+    if not listing_id or not listings.filter(external_listing_id=listing_id).exists():
+        return JsonResponse({"error": "Listing is not part of this valuation."}, status=400)
+
+    result = _recalculate_valuation_preview(run, {listing_id})
+    snapshot = {
+        **run.input_snapshot,
         "confidence": result["confidence"],
-        "source": "ebay",
-        "currency": "USD",
-        "valuation_run_id": (
-            str(valuation_run.public_id)
-            if valuation_run is not None
-            else None
-        ),
-        "message": result.get("message"),
-    })
+        "parent_valuation_run_id": str(run.public_id),
+        "excluded_listing_id": listing_id,
+    }
+    revised = _save_valuation_preview(
+        item=run.item,
+        user=request.user,
+        result=result,
+        results_found=listings.count(),
+        snapshot=snapshot,
+    )
+    return _valuation_preview_response(
+        run.item, snapshot.get("query", run.item.name), result, revised,
+    )
 
 @require_GET
 def item_valuation_history_api(request, item_id):
