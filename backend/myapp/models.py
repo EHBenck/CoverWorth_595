@@ -125,6 +125,24 @@ class Inventory(models.Model):
     def __str__(self):
         return self.name
 
+class InventoryValueSnapshot(models.Model):
+    inventory = models.ForeignKey(
+        Inventory,
+        on_delete=models.CASCADE,
+        related_name="value_snapshots",
+    )
+    month_end = models.DateField()
+    estimated_value = models.DecimalField(max_digits=16, decimal_places=2)
+    purchase_value = models.DecimalField(max_digits=16, decimal_places=2)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["inventory", "month_end"],
+                name="unique_inventory_value_month_end",
+            ),
+        ]
+
 # CATEGORY
 
 class Category(models.Model):
@@ -361,6 +379,15 @@ class Item(models.Model):
         blank=True,
         null=True,
     )
+
+    accepted_valuation_run = models.ForeignKey(
+        "ValuationRun",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    valuation_undo_snapshot = models.JSONField(null=True, blank=True)
 
     manual_value = models.DecimalField(
         max_digits=12,

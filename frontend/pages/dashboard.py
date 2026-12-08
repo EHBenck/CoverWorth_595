@@ -4,6 +4,14 @@ from nicegui import app, run, ui
 from utilities.attachments import attachment_url
 from backend_client import BACKEND_URL, authenticated_session, csrf_headers
 from utilities.nav_wrapper import build_app_shell
+from utilities.page_states import (
+    PageLoadError,
+    SessionExpired,
+    end_session,
+    request_failed,
+    show_empty_state,
+    show_error_state,
+)
 
 
 # COVERWORTH DASHBOARD
@@ -13,35 +21,28 @@ BACKEND_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:8000").rstrip("/")
 # ------------------------------------------------------------------
 
 def load_dashboard_data(cookies):
-    """Fetch dashboard summary using this browser's Django session."""
+    """Fetch dashboard summary using this browser's Django session.
+
+    A failed request raises instead of returning zeros, so an unreachable
+    server is never shown as an empty inventory.
+    """
     try:
         response = authenticated_session(cookies).get(
             f"{BACKEND_URL}/api/dashboard/",
             timeout=5,
         )
         if response.status_code == 401:
-            return None
+            raise SessionExpired()
         response.raise_for_status()
         data = response.json()
-        return {
-            "summary": data.get("summary", {}),
-            "category_data": data.get("category_data", []),
-            "recent_items": data.get("recent_items", []),
-            "inventory_id": data.get("inventory_id"),
-        }
-    except requests.RequestException as e:
-        print(f"Error loading dashboard: {e}")
-        return {
-            "summary": {
-                "total_items": 0,
-                "estimated_value": 0,
-                "purchase_value": 0,
-                "items_needing_attention": 0,
-            },
-            "category_data": [],
-            "recent_items": [],
-            "inventory_id": None,
-        }
+    except (requests.RequestException, ValueError) as error:
+        raise PageLoadError(request_failed("your dashboard", error)) from error
+    return {
+        "summary": data.get("summary", {}),
+        "category_data": data.get("category_data", []),
+        "recent_items": data.get("recent_items", []),
+        "inventory_id": data.get("inventory_id"),
+    }
 
 
 def show_login_page(error_message=""):
@@ -75,6 +76,8 @@ def show_login_page(error_message=""):
                 
                 app.storage.user["auth_cookies"] = session.cookies.get_dict()
                 app.storage.user["username"] = response.json()["username"]
+                app.storage.user["first_name"] = response.json()["first_name"]
+                app.storage.user["last_name"] = response.json()["last_name"]
                 ui.navigate.to("/dashboard")
 
             ui.button("Sign in", on_click=submit_login, icon="login").props(
@@ -87,28 +90,6 @@ def show_login_page(error_message=""):
                     "flat dense color=primary no-caps"
                 )
 
-
-
-async def sign_out():
-    session = authenticated_session()
-
-    try:
-        response = session.post(
-            f"{BACKEND_URL}/api/auth/logout/",
-            headers=csrf_headers(session),
-            timeout=5,
-        )
-        response.raise_for_status()
-    except requests.RequestException:
-        ui.notify(
-            "The server could not confirm sign-out.",
-            type="negative",
-        )
-
-    app.storage.user.pop("auth_cookies", None)
-    app.storage.user.pop("username", None)
-
-    ui.navigate.to("/")
 
 
 # ------------------------------------------------------------------
@@ -182,7 +163,7 @@ def stat_card(
     value: str,
     icon: str,
     icon_color: str = "text-blue-600",
-    change_text: str | None = None,
+    change_pct: float | None = None,
 ) -> None:
 
     with ui.card().classes(
@@ -199,14 +180,20 @@ def stat_card(
 
                 ui.label(title).classes("stat-label")
 
-                if change_text:
+                if change_pct is not None:
+                    if change_pct < 0:
+                        trend_icon, trend_color = "trending_down", "bg-red-50 text-red-700"
+                    elif change_pct > 0:
+                        trend_icon, trend_color = "trending_up", "bg-green-50 text-green-700"
+                    else:
+                        trend_icon, trend_color = "trending_flat", "bg-gray-100 text-gray-700"
+
+                    change_label = f"{change_pct:+.1f}%" if change_pct else "0.0%"
                     with ui.row().classes(
-                        "items-center gap-1 "
-                        "bg-green-50 text-green-700 "
-                        "px-3 py-1 rounded-full"
+                        f"items-center gap-1 px-3 py-1 rounded-full {trend_color}"
                     ):
-                        ui.icon("trending_up").classes("text-sm")
-                        ui.label(change_text).classes(
+                        ui.icon(trend_icon).classes("text-sm")
+                        ui.label(f"{change_label} vs. last month-end").classes(
                             "text-xs font-medium"
                         )
 
@@ -239,9 +226,17 @@ def value_by_category_card(category_data) -> None:
     with ui.card().classes("dashboard-card w-full p-6 h-full"):
         
         # Header
-        with ui.row().classes("w-full items-center justify-between mb-2"):
+        with ui.row().classes("w-full items-center mb-2"):
             ui.label("Value by Category").classes("section-title")
-            ui.button(icon="more_vert").props("flat round dense color=grey-7")
+
+        if not category_data:
+            show_empty_state(
+                "donut_large",
+                "No values to chart yet",
+                "Category totals appear here once your items have a value.",
+                padding="py-20",
+            )
+            return
 
         # Main Layout: Chart on the left, Custom Legend on the right
         with ui.row().classes("w-full items-center justify-between gap-4"):
@@ -327,7 +322,7 @@ def value_by_category_card(category_data) -> None:
 
 
 
-def recent_items_card(recent_items) -> None:
+def recent_items_card(recent_items, inventory_id=None) -> None:
 
     with ui.card().classes(
         "dashboard-card w-full p-6 h-full"
@@ -344,9 +339,22 @@ def recent_items_card(recent_items) -> None:
             ui.button(
                 "View all",
                 icon="chevron_right",
+                on_click=lambda: ui.navigate.to("/inventory"),
             ).props(
                 "flat color=primary no-caps"
             )
+
+        if not recent_items:
+            show_empty_state(
+                "inventory_2",
+                "No items yet",
+                "Add your first item to start tracking what you own.",
+                action_label="Add Item",
+                action_icon="add",
+                on_action=lambda: ui.navigate.to(f"/add-item/{inventory_id}"),
+                padding="py-16",
+            )
+            return
 
         for index, item in enumerate(recent_items):
             with ui.row().classes(
@@ -456,6 +464,7 @@ def attention_banner(dashboard_data) -> None:
             ui.button(
                 "Review",
                 icon="arrow_forward",
+                on_click=lambda: ui.navigate.to("/valuations"),
             ).props(
                 "flat color=primary no-caps"
             ).classes(
@@ -484,7 +493,6 @@ async def dashboard_page():
     build_app_shell(
         "Dashboard",
         username=app.storage.user.get("username", "User"),
-        on_sign_out=sign_out,
     )
 
     with ui.column().classes(
@@ -495,13 +503,15 @@ async def dashboard_page():
         ui.label("Loading dashboard...").classes("muted")
 
     await ui.context.client.connected()
-    api_data = await run.io_bound(load_dashboard_data, cookies)
-
-    if api_data is None:
-        app.storage.user.pop("auth_cookies", None)
-        app.storage.user.pop("username", None)
-        app.storage.user["login_message"] = "Your session expired. Please sign in again."
-        ui.navigate.to("/")
+    try:
+        api_data = await run.io_bound(load_dashboard_data, cookies)
+    except SessionExpired:
+        end_session()
+        return
+    except PageLoadError as error:
+        loading.delete()
+        with ui.column().classes("dashboard-container page-content-frame p-7"):
+            show_error_state(str(error), title="Dashboard unavailable")
         return
 
     loading.delete()
@@ -567,21 +577,16 @@ async def dashboard_page():
 
             stat_card(
                 title="Estimated Value",
-                value=(
-                    f'${dashboard_data["estimated_value"]:,.2f}'
-                ),
-                icon="trending_up",
-                icon_color="text-green-600",
-                change_text="+12% from last month",
+                value=f'${dashboard_data["estimated_value"]:,.2f}',
+                icon="payments",
+                change_pct=dashboard_data.get("estimated_value_change_pct"),
             )
 
             stat_card(
                 title="Purchase Value",
-                value=(
-                    f'${dashboard_data["purchase_value"]:,.2f}'
-                ),
+                value=f'${dashboard_data["purchase_value"]:,.2f}',
                 icon="sell",
-                change_text="+8% from last month",
+                change_pct=dashboard_data.get("purchase_value_change_pct"),
             )
 
         # ----------------------------------------------------------
@@ -595,11 +600,12 @@ async def dashboard_page():
 
             value_by_category_card(category_data)
 
-            recent_items_card(recent_items)
+            recent_items_card(recent_items, inventory_id)
 
         # ----------------------------------------------------------
         # ATTENTION / REVIEW BANNER
         # ----------------------------------------------------------
 
-        attention_banner(dashboard_data)
-
+        # "0 items need attention" is noise, so the banner only shows when it matters.
+        if dashboard_data.get("items_needing_attention"):
+            attention_banner(dashboard_data)

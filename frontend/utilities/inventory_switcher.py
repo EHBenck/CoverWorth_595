@@ -12,6 +12,43 @@ from nicegui import app, run, ui
 from nicegui.element import Element
 
 from backend_client import BACKEND_URL, authenticated_session, csrf_headers
+from utilities.page_states import BACKEND_UNAVAILABLE, request_failed
+
+ui.add_css(
+    """
+    .inventory-switcher-select .q-field__control {
+        min-height: 42px;
+        border-radius: 10px;
+        background: #ffffff;
+    }
+
+    .inventory-switcher-select .q-field__native,
+    .inventory-switcher-select .q-field__input {
+        color: #0f172a;
+        font-weight: 600;
+        font-size: 14px;
+    }
+
+    .inventory-switcher-select .q-field__label {
+        color: #64748b;
+        font-size: 12px;
+    }
+
+    .inventory-switcher-new {
+        min-height: 40px;
+        border: 1px solid #dce3ec;
+        border-radius: 10px;
+        background: #ffffff;
+        color: #1769c2;
+        padding: 0 12px;
+    }
+
+    .inventory-switcher-new:hover {
+        background: #f8fafc;
+    }
+    """,
+    shared=True,
+)
 
 
 class InventoryApiError(Exception):
@@ -56,7 +93,8 @@ def _post_inventory(cookies: dict, endpoint: str, payload: dict) -> tuple[dict, 
 
 def _fetch_inventories(cookies: dict) -> tuple[dict[str, str], str | None]:
     response = authenticated_session(cookies).get(
-        f"{BACKEND_URL}/api/inventories/", timeout=5,
+        f"{BACKEND_URL}/api/inventories/",
+        timeout=5,
     )
     response.raise_for_status()
     result = response.json()
@@ -85,7 +123,7 @@ def show_inventory_switcher(active_page: str) -> None:
         except (requests.RequestException, ValueError) as error:
             loading_label.text = "Inventories unavailable"
             loading_label.classes("text-negative")
-            loading_label.tooltip(str(error))
+            loading_label.tooltip(request_failed("your inventories", error))
             return
 
         loading_label.delete()
@@ -134,7 +172,14 @@ def _render_inventory_switcher(
                 {"inventory_id": new_id},
             )
         except (requests.RequestException, InventoryApiError, ValueError) as error:
-            ui.notify(f"Could not switch inventory: {error}", type="negative")
+            ui.notify(
+                f"Could not switch inventory. {error}"
+                if isinstance(error, InventoryApiError)
+                else BACKEND_UNAVAILABLE
+                if isinstance(error, (requests.ConnectionError, requests.Timeout))
+                else "Could not switch inventory. Please try again.",
+                type="negative",
+            )
             # Restore the visible selection; don't issue a second API call.
             dropdown.value = state["active_id"]
         else:
@@ -145,12 +190,18 @@ def _render_inventory_switcher(
         finally:
             dropdown.enable()
             state["busy"] = False
-    print("DEBUG: Creating inventory dialog")
+
     with ui.dialog() as create_dialog:
         with ui.card().classes("w-96 max-w-full p-5 gap-4"):
             ui.label("Create Inventory").classes("text-xl font-bold")
-            name_input = ui.input("Inventory name").props("outlined autofocus").classes("w-full")
-            description_input = ui.textarea("Description (optional)").props("outlined").classes("w-full")
+            name_input = (
+                ui.input("Inventory name").props("outlined autofocus").classes("w-full")
+            )
+            description_input = (
+                ui.textarea("Description (optional)")
+                .props("outlined")
+                .classes("w-full")
+            )
 
             async def create_inventory() -> None:
                 name = (name_input.value or "").strip()
@@ -163,19 +214,43 @@ def _render_inventory_switcher(
                 state["busy"] = True
                 create_button.disable()
                 try:
-                    _, new_cookies = await asyncio.to_thread(
+                    result, new_cookies = await asyncio.to_thread(
                         _post_inventory,
                         dict(app.storage.user.get("auth_cookies", {})),
                         "/api/inventories/",
                         {"name": name, "description": description_input.value or ""},
                     )
-                except (requests.RequestException, InventoryApiError, ValueError) as error:
-                    ui.notify(f"Could not create inventory: {error}", type="negative")
+                except InventoryApiError as error:
+                    ui.notify(f"Could not create inventory. {error}", type="negative")
+                except (requests.RequestException, ValueError) as error:
+                    ui.notify(
+                        BACKEND_UNAVAILABLE
+                        if isinstance(error, (requests.ConnectionError, requests.Timeout))
+                        else "Could not create inventory. Please try again.",
+                        type="negative",
+                    )
                 else:
                     app.storage.user["auth_cookies"] = new_cookies
+                    new_inventory = result.get("inventory", {})
+                    new_id = new_inventory.get("public_id")
+
+                    if new_id:
+                        options[new_id] = new_inventory.get("name", name)
+                        state["active_id"] = new_id
+                        dropdown.options = options
+                        dropdown.value = new_id
+                        dropdown.update()
+
                     create_dialog.close()
-                    ui.notify(f"Created inventory: {name}", type="positive")
-                    # Django automatically selects the inventory it creates.
+
+                    name_input.value = ""
+                    description_input.value = ""
+
+                    ui.notify(
+                        f"Created inventory: {name}",
+                        type="positive",
+                    )
+
                     ui.navigate.to("/inventory")
                 finally:
                     create_button.enable()
@@ -188,13 +263,22 @@ def _render_inventory_switcher(
                 )
 
     with container:
-        with ui.row().classes("items-center gap-1"):
-            dropdown = ui.select(
-                options=options,
-                value=active_id,
-                label="Inventory",
-                on_change=select_inventory,
-            ).props("outlined dense options-dense").classes("w-44 max-w-[28vw]")
-            ui.button("New", icon="add", on_click=create_dialog.open).props(
-                "flat dense no-caps color=primary"
-            ).tooltip("Create inventory")
+        with ui.row().classes("items-center gap-2"):
+            dropdown = (
+                ui.select(
+                    options=options,
+                    value=active_id,
+                    label="Inventory",
+                    on_change=select_inventory,
+                )
+                .props("outlined " "dense " "options-dense " "prepend-icon=inventory_2")
+                .classes("inventory-switcher-select " "w-52 max-w-[30vw]")
+            )
+
+            ui.button(
+                "New",
+                icon="add",
+                on_click=create_dialog.open,
+            ).props(
+                "flat " "dense " "no-caps"
+            ).classes("inventory-switcher-new").tooltip("Create inventory")

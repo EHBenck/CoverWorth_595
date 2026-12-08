@@ -1,13 +1,12 @@
-from collections.abc import Callable
-
 import requests
 from nicegui import app, run, ui
 
+from backend_client import BACKEND_URL, authenticated_session, csrf_headers
 from utilities.attachments import attachment_url
 from utilities.inventory_search import SearchSessionExpired, search_items
 from utilities.inventory_switcher import InventoryApiError, show_inventory_switcher
+from utilities.page_states import end_session
 
-#TODO : Replace user related things with dynamic username from backend
 
 ui.add_css("""
     .sidebar,
@@ -49,6 +48,13 @@ ui.add_css("""
         box-shadow: none;
     }
 
+    .q-avatar__content {
+        display: flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+        line-height: 1 !important;
+    }
+
     .page-content-frame.page-content-frame {
         box-sizing: border-box;
         width: 100%;
@@ -88,10 +94,48 @@ ui.add_css("""
 """, shared=True)
 
 
-def _initials(username: str) -> str:
-    """First two letters of the username, uppercased."""
-    letters = [c for c in username if c.isalpha()]
-    return "".join(letters[:2]).upper() or "?"
+def _get_display_name(username: str | None = None) -> str:
+    first = (app.storage.user.get("first_name") or "").strip()
+    last = (app.storage.user.get("last_name") or "").strip()
+
+    if first or last:
+        return " ".join(part for part in (first, last) if part)
+
+    return (
+        username
+        or app.storage.user.get("username")
+        or "Account"
+    )
+
+
+def _initials(full_name: str) -> str:
+    parts = full_name.split()
+
+    if len(parts) >= 2:
+        return f"{parts[0][0]}{parts[-1][0]}".upper()
+
+    return parts[0][:2].upper() if parts else "?"
+
+
+async def _sign_out() -> None:
+    session = authenticated_session()
+
+    try:
+        response = session.post(
+            f"{BACKEND_URL}/api/auth/logout/",
+            headers=csrf_headers(session),
+            timeout=5,
+        )
+        response.raise_for_status()
+    except requests.RequestException:
+        ui.notify(
+            "The server could not confirm sign-out.",
+            type="negative",
+        )
+
+    app.storage.user.pop("auth_cookies", None)
+    app.storage.user.pop("username", None)
+    ui.navigate.to("/")
 
 
 def _navigation_item(
@@ -154,10 +198,7 @@ def _build_global_search() -> None:
                 )
             except SearchSessionExpired:
                 close()
-                app.storage.user.pop("auth_cookies", None)
-                app.storage.user.pop("username", None)
-                ui.notify("Your session expired. Please sign in again.", type="warning")
-                ui.navigate.to("/")
+                end_session()
                 return
             except (requests.RequestException, InventoryApiError, ValueError):
                 matches = None
@@ -175,7 +216,7 @@ def _build_global_search() -> None:
                         "text-sm text-negative p-3"
                     )
                 elif not matches:
-                    ui.label("No items found").classes("text-sm text-grey-6 p-3")
+                    ui.label(f'No results for "{query}"').classes("text-sm text-grey-6 p-3")
                 for item in (matches or [])[:8]:
                     with ui.row().classes(
                         "global-search-result w-full items-center gap-3 px-3 py-2 rounded"
@@ -217,9 +258,9 @@ def _build_global_search() -> None:
 
 def build_app_shell(
     active_page: str,
-    username: str = "Kevin M.",
-    on_sign_out: Callable[[], object] | None = None,
+    username: str | None = None,
 ) -> None:
+    display_name = _get_display_name(username)
     with ui.left_drawer(
         value=True,
         top_corner=True,
@@ -249,15 +290,15 @@ def build_app_shell(
         ui.space()
         _build_global_search()
         ui.space()
-        ui.button(icon="notifications_none").props("flat round color=grey-8")
-        ui.avatar(_initials(username), color="primary", text_color="white").classes("ml-2")
-        ui.label(username).classes("font-medium hidden md:block")
+        with ui.avatar(
+            color="primary",
+            text_color="white",
+        ).classes("ml-2 select-none"):
+            ui.label(_initials(display_name)).classes(
+                "font-serif font-normal leading-none -translate-y-[0.25px]"
+            )
+            
 
-        if on_sign_out:
-            ui.button("Sign out", on_click=on_sign_out, icon="logout").props(
-                "flat no-caps color=grey-8"
-            )
-        else:
-            ui.button(icon="keyboard_arrow_down").props(
-                "flat round dense color=grey-8"
-            )
+        ui.button("Sign out", on_click=_sign_out, icon="logout").props(
+            "flat no-caps color=grey-8"
+        )

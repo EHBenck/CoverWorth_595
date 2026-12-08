@@ -15,6 +15,7 @@ from nicegui import app, ui
 from nicegui.testing import User
 
 from tests.ui_helpers import click_button, make_backend_unreachable, open_login, set_value, sign_in
+from utilities.page_states import BACKEND_UNAVAILABLE
 
 
 PROTECTED_PATHS = [
@@ -50,7 +51,8 @@ async def test_register_from_login_page_lands_on_empty_dashboard(user: User, api
     user.find("Create account").click()
 
     await user.should_see("Recent Items", retries=20)
-    await user.should_see(username)
+    await user.should_see("Sign out", retries=20)
+    await user.should_see("Total Items", retries=20)
     api.post("/api/auth/login/", json={"username": username, "password": "Sturdy-passphrase-42"})
     assert api.get("/api/dashboard/").json()["summary"]["total_items"] == 0
 
@@ -116,11 +118,34 @@ async def test_login_with_wrong_password_shows_error(user: User, account) -> Non
 async def test_sign_out_returns_to_login_and_locks_pages(user: User, account) -> None:
     await sign_in(user, account)
 
+    await user.open("/reports")
+    await user.should_see(kind=ui.button, content="Sign out")
     user.find(kind=ui.button, content="Sign out").click()
     await user.should_see("Sign in to your account", retries=20)
 
     await user.open("/reports")
     await user.should_see("Sign in to your account", retries=20)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/dashboard",
+        "/inventory",
+        "/categories",
+        "/valuations",
+        "/reports",
+        "/settings",
+    ],
+)
+async def test_sign_out_is_visible_on_every_main_page(
+    user: User,
+    account,
+    path: str,
+) -> None:
+    await sign_in(user, account)
+    await user.open(path)
+    await user.should_see(kind=ui.button, content="Sign out", retries=20)
 
 
 # ------------------------------------------------------------
@@ -316,33 +341,29 @@ async def test_login_and_register_report_unreachable_backend(user: User, account
     await user.should_see("Could not connect to the server. Try again.", retries=50)
 
 
-async def test_pages_still_render_when_backend_goes_down(user: User, account, api, monkeypatch) -> None:
+async def test_pages_explain_when_backend_goes_down(user: User, account, api, monkeypatch) -> None:
     api.create_category("Electronics")
     inventory_id = api.inventory_id()
     await sign_in(user, account)
 
     make_backend_unreachable(monkeypatch)
 
-    await user.open("/dashboard")
-    await user.should_see("Recent Items", retries=50)
-
-    await user.open(f"/edit-item/{uuid.uuid4()}")
-    await user.should_see("Item not found", retries=50)
-
-    await user.open(f"/item/{uuid.uuid4()}")
-    await user.should_see("Item not found", retries=50)
-
-    await user.open("/inventory")
-    await user.should_see("Could not load your inventory.", retries=50)
-
-    await user.open("/valuations")
-    await user.should_see("Could not load inventory", retries=50)
-
-    await user.open("/categories")
-    await user.should_see("Categories", retries=50)
-
-    await user.open("/reports")
-    await user.should_see("Reports", retries=50)
+    # A lost connection is reported as such, never as empty data or a missing item.
+    for path, title in [
+        ("/dashboard", "Dashboard unavailable"),
+        (f"/edit-item/{uuid.uuid4()}", "Item unavailable"),
+        (f"/item/{uuid.uuid4()}", "Item unavailable"),
+        ("/inventory", "Inventory unavailable"),
+        ("/valuations", "Valuations unavailable"),
+        ("/categories", "Categories unavailable"),
+        ("/reports", "Reports unavailable"),
+    ]:
+        await user.open(path)
+        await user.should_see(title, retries=50)
+        await user.should_see(BACKEND_UNAVAILABLE)
+        await user.should_see(marker="error-state")
+        await user.should_not_see("Item not found")
+        await user.should_not_see("No items yet")
 
     await user.open(f"/add-item/{inventory_id}")
     await user.should_see("Add Item", retries=50)

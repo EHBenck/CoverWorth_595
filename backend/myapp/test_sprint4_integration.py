@@ -39,12 +39,12 @@ User = get_user_model()
 
 EBAY_FIXTURE = (
     Path(__file__).resolve().parents[1]
-    / "inventory_manager" / "fixtures" / "raw" / "ebay_iphone13.json"
+    / "inventory_manager" / "fixtures" / "raw" / "mock_iphone13.json"
 )
 EBAY_SEARCH_URL = "https://api.ebay.com/buy/browse/v1/item_summary/search"
 
 # Result of estimate() on the recorded fixture for a used item.
-FIXTURE_ESTIMATE = 247.0
+FIXTURE_ESTIMATE = 248.31
 
 
 def ebay_response(payload=None, status=200, body=None):
@@ -234,7 +234,7 @@ class Sprint4WorkflowTestCase(TemporaryMediaMixin, TestCase):
         self.assertEqual(search.call_args.kwargs["params"]["q"], "iPhone 13 Apple 128GB")
         valuation = response.json()
         self.assertEqual(valuation["estimate"], FIXTURE_ESTIMATE)
-        self.assertEqual(valuation["sample_count"], 11)
+        self.assertEqual(valuation["sample_count"], 10)
         self.assertEqual(valuation["confidence"], "medium")
         self.assertIsNotNone(valuation["valuation_run_id"])
 
@@ -247,14 +247,14 @@ class Sprint4WorkflowTestCase(TemporaryMediaMixin, TestCase):
         self.assertEqual(response.json()["estimated_value"], FIXTURE_ESTIMATE)
 
         detail = frontend.get(f"/api/item/{item_id}/").json()["item"]
-        self.assertEqual(detail["current_estimated_amount"], "247.00")
+        self.assertEqual(detail["current_estimated_amount"], "248.31")
         self.assertIsNotNone(detail["valuation_date"])
 
         # View History: stored on the item (no history endpoint yet)
         runs = ValuationRun.objects.filter(item__public_id=item_id)
         self.assertEqual(
             [(run.status, run.estimated_amount, run.requested_by.username) for run in runs],
-            [("success", Decimal("247.00"), "alice")],
+            [("success", Decimal("248.31"), "alice")],
         )
         self.assertEqual(runs[0].input_snapshot["query"], "iPhone 13 Apple 128GB")
 
@@ -287,10 +287,10 @@ class Sprint4WorkflowTestCase(TemporaryMediaMixin, TestCase):
         frontend.accept_valuation(item_id, run_id)
 
         detail = frontend.get(f"/api/item/{item_id}/").json()["item"]
-        self.assertEqual(detail["effective_value"], "247.00")
+        self.assertEqual(detail["effective_value"], "248.31")
         self.assertEqual(detail["effective_value_source"], "estimated")
         self.assertIsNone(detail["manual_value"])
-        self.assertEqual(frontend.get("/api/dashboard/").json()["summary"]["estimated_value"], 247.0)
+        self.assertEqual(frontend.get("/api/dashboard/").json()["summary"]["estimated_value"], 248.31)
 
 
 class UserIsolationTestCase(TemporaryMediaMixin, TestCase):
@@ -412,6 +412,8 @@ class EmptyInventoryTestCase(TemporaryMediaMixin, TestCase):
                 "total_items": 0,
                 "estimated_value": 0.0,
                 "purchase_value": 0.0,
+                "estimated_value_change_pct": None,
+                "purchase_value_change_pct": None,
                 "items_needing_attention": 0,
             },
         )
@@ -672,7 +674,25 @@ class EbayFailureTestCase(TestCase):
         item.condition = "new"
         item.save()
 
-        with fake_ebay():
+        payload = {
+            "itemSummaries": [
+                {
+                    "title": "Apple iPhone 13 128GB",
+                    "conditionId": condition_id,
+                    "price": {"value": price, "currency": "USD"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                }
+                for condition_id, price in [
+                    ("1000", "209.99"),
+                    ("1000", "229.99"),
+                    ("1000", "249.99"),
+                    ("1500", "99.99"),  # Open box / new other
+                    ("3000", "149.99"),  # Used
+                ]
+            ],
+        }
+
+        with fake_ebay(ebay_response(payload)):
             response = self.frontend.run_valuation(self.item_id)
 
         data = response.json()

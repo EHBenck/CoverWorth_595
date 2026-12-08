@@ -32,6 +32,8 @@ from myapp.models import (
     ComparableListing,
 )
 from inventory_manager.pipeline.schemas import Listing
+from django.test import override_settings
+from myapp.views import _recalculate_valuation_preview
 
 User = get_user_model()
 
@@ -128,6 +130,8 @@ class FreshDatabaseTestCase(TestCase):
                 "total_items": 0,
                 "estimated_value": 0.0,
                 "purchase_value": 0.0,
+                "estimated_value_change_pct": None,
+                "purchase_value_change_pct": None,
                 "items_needing_attention": 0,
             },
         )
@@ -445,6 +449,124 @@ class BasicApiErrorTestCase(TestCase):
         self.assertEqual(self.owner.get("/api/dashboard/").status_code, 401)
 
 class ValuationPersistenceTestCase(TestCase):
+    @patch("myapp.views.search_ebay")
+    def test_excluding_a_comparable_recalculates_without_changing_item_value(
+        self, mock_search
+    ):
+        mock_search.return_value = [
+            Listing(
+                "Apple iPhone 13 128GB Unlocked",
+                Decimal(price),
+                "used",
+                f"test-{index}",
+            )
+            for index, price in enumerate(("200", "250", "300", "350"), start=1)
+        ]
+        url = f"/api/item/{self.item.public_id}/valuation/"
+        preview = self.frontend.post_form(url, {})
+        self.assertEqual(preview.status_code, 200, preview.content)
+        original = preview.json()
+        self.assertEqual(original["estimate"], 275)
+
+        response = self.frontend.post_form(f"{url}exclude/", {
+            "valuation_run_id": original["valuation_run_id"],
+            "listing_id": "test-4",
+        })
+        self.assertEqual(response.status_code, 200, response.content)
+        revised = response.json()
+        self.assertEqual(revised["estimate"], 250)
+        self.assertEqual(revised["sample_count"], 3)
+        self.assertNotEqual(revised["valuation_run_id"], original["valuation_run_id"])
+        self.assertNotIn("test-4", [row["listing_id"] for row in revised["comparables"]])
+
+        response = self.frontend.post_form(f"{url}exclude/", {
+            "valuation_run_id": revised["valuation_run_id"],
+            "listing_id": "test-3",
+        })
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["sample_count"], 2)
+        self.assertIsNone(response.json()["estimate"])
+        self.assertIsNone(response.json()["valuation_run_id"])
+
+        self.item.refresh_from_db()
+        self.assertIsNone(self.item.current_estimated_amount)
+        self.assertEqual(
+            ValuationRun.objects.get(public_id=original["valuation_run_id"]).sample_count,
+            4,
+        )
+        self.assertEqual(mock_search.call_count, 1)
+
+    @override_settings(VALUATION_ML_FALLBACK_ENABLED=True)
+    @patch("myapp.views.select_ml_comparables")
+    @patch("myapp.views.search_ebay")
+    def test_ml_fallback_recovers_estimate_and_handles_missing_model(
+        self, mock_search, mock_ml
+    ):
+        self.item.name = "Herman Miller Aeron Remastered"
+        self.item.brand = "Herman Miller"
+        self.item.model_number = "AER1B"
+        self.item.condition = "used"
+        self.item.save()
+
+        listings = [
+            Listing(
+                "Herman Miller Aeron Remastered Size B",
+                Decimal(price), "used", str(index),
+            )
+            for index, price in enumerate(("800", "900", "1000"), start=1)
+        ]
+        mock_search.return_value = listings
+        mock_ml.side_effect = [listings, FileNotFoundError("Model artifact missing")]
+        url = f"/api/item/{self.item.public_id}/valuation/?ebay_category_id=12345"
+
+        with patch("myapp.views.load_comparable_model", return_value={"model_version": "test-v1"}):
+            recovered = self.frontend.post_form(url, {})
+        self.assertEqual(recovered.status_code, 200, recovered.content)
+        self.assertEqual(recovered.json()["estimate"], 900)
+        self.assertIn("ML-assisted", recovered.json()["message"])
+        mock_ml.assert_called_once_with(listings, self.item.name, "used")
+
+        run = ValuationRun.objects.get(item=self.item)
+        self.assertEqual(run.input_snapshot["matching_method"], "ml_fallback")
+        self.assertEqual(run.input_snapshot["model_version"], "test-v1")
+
+        with self.assertLogs("myapp.views", level="ERROR"):
+            unavailable = self.frontend.post_form(url, {})
+        self.assertEqual(unavailable.status_code, 200, unavailable.content)
+        self.assertIsNone(unavailable.json()["estimate"])
+
+    @patch("myapp.views.search_ebay")
+    def test_smart_search_recovers_sectional_estimate(self, mock_search):
+        self.item.name = "L-Shaped Sectional Sofa"
+        self.item.brand = "La-Z-Boy"
+        self.item.model_number = ""
+        self.item.condition = "used"
+        self.item.save()
+
+        initial = [
+            Listing("La-Z-Boy L-Shaped Sectional Sofa", Decimal("500"), "used", "1"),
+        ]
+        broader = initial + [
+            Listing("La-Z-Boy Reclining Sectional", Decimal("650"), "used", "2"),
+            Listing("La-Z-Boy Sectional Couch", Decimal("800"), "used", "3"),
+            Listing("Gray Sectional Sofa", Decimal("100"), "used", "4"),
+        ]
+        mock_search.side_effect = [initial, initial, broader]
+        url = f"/api/item/{self.item.public_id}/valuation/"
+
+        regular = self.frontend.post_form(url, {})
+        self.assertEqual(regular.status_code, 200)
+        self.assertIsNone(regular.json()["estimate"])
+        self.assertEqual(regular.json()["sample_count"], 1)
+        self.assertEqual(mock_search.call_count, 1)
+
+        refined = self.frontend.post_form(f"{url}?ebay_category_id=38208", {})
+        self.assertEqual(refined.status_code, 200)
+        result = refined.json()
+        self.assertEqual(result["estimate"], 650)
+        self.assertEqual(result["message"], "Broader match: used La-Z-Boy sectionals.")
+        self.assertEqual({row["listing_id"] for row in result["comparables"]}, {"1", "2", "3"})
+
     def setUp(self):
         self.frontend = FrontendClient()
         self.frontend.register("valuation_user")
@@ -475,6 +597,8 @@ class ValuationPersistenceTestCase(TestCase):
                 condition="used",
                 listing_id="test-001",
                 url="https://www.ebay.com/itm/001",
+                seller_username="phone-shop",
+                image_url="https://example.com/phone.jpg",
             ),
             Listing(
                 title="Apple iPhone 13 128GB Unlocked",
@@ -493,14 +617,18 @@ class ValuationPersistenceTestCase(TestCase):
         ]
 
         response = self.frontend.post_form(
-            f"/api/item/{self.item.public_id}/valuation/",
+                f"/api/item/{self.item.public_id}/valuation/?ebay_category_id=6001&ebay_category_label=Cars%20%26%20Trucks",
             {},
         )
 
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.json()["comparables"]), 3)
+        self.assertEqual(mock_search.call_args.kwargs["category_id"], "6001")
 
         valuation = ValuationRun.objects.get(item=self.item)
 
+        self.assertEqual(valuation.input_snapshot["ebay_category_id"], "6001")
+        self.assertEqual(valuation.input_snapshot["ebay_category_label"], "Cars & Trucks")
         self.assertEqual(valuation.estimated_amount, Decimal("250.00"))
 
         source = ValuationSourceResult.objects.get(
@@ -518,6 +646,70 @@ class ValuationPersistenceTestCase(TestCase):
 
         self.assertEqual(listing.price, Decimal("200.00"))
         self.assertEqual(listing.url, "https://www.ebay.com/itm/001")
+        self.assertEqual(listing.metadata["seller_username"], "phone-shop")
+        self.assertEqual(listing.metadata["image_url"], "https://example.com/phone.jpg")
+
+        revised = _recalculate_valuation_preview(valuation, {"test-001"})
+        self.assertEqual(revised["n"], 2)
+        self.assertIsNone(revised["estimate"])
+
+    def test_undo_accepted_valuation_restores_manual_value(self):
+        self.item.manual_value = Decimal("180.00")
+        self.item.save(update_fields=["manual_value"])
+        run = ValuationRun.objects.create(
+            item=self.item,
+            requested_by=self.item.inventory.owner,
+            estimated_amount=Decimal("250.00"),
+            status="success",
+        )
+        url = f"/api/item/{self.item.public_id}/valuation/"
+        payload = {"valuation_run_id": str(run.public_id)}
+
+        accepted = self.frontend.post_json(f"{url}accept/", payload)
+        self.assertEqual(accepted.status_code, 200, accepted.content)
+        self.item.refresh_from_db()
+        self.assertEqual(self.item.effective_value, Decimal("250.00"))
+
+        undone = self.frontend.post_form(f"{url}undo/", payload)
+        self.assertEqual(undone.status_code, 200, undone.content)
+        self.item.refresh_from_db()
+        self.assertEqual(self.item.effective_value, Decimal("180.00"))
+        self.assertIsNone(self.item.valuation_undo_snapshot)
+        self.assertTrue(ValuationRun.objects.filter(pk=run.pk).exists())
+
+        repeated = self.frontend.post_form(f"{url}undo/", payload)
+        self.assertEqual(repeated.status_code, 409)
+        
+    def test_undo_restores_previous_estimate_and_category(self):
+        url = f"/api/item/{self.item.public_id}/valuation/"
+        runs = []
+        for amount, category in [
+            ("180.00", "Scanners"),
+            ("250.00", "Other Printer & Scanner Accs"),
+        ]:
+            run = ValuationRun.objects.create(
+                item=self.item,
+                requested_by=self.item.inventory.owner,
+                estimated_amount=Decimal(amount),
+                status="success",
+                input_snapshot={"ebay_category_label": category},
+            )
+            response = self.frontend.post_json(
+                f"{url}accept/", {"valuation_run_id": str(run.public_id)}
+            )
+            self.assertEqual(response.status_code, 200, response.content)
+            runs.append(run)
+
+        response = self.frontend.post_form(
+            f"{url}undo/", {"valuation_run_id": str(runs[1].public_id)}
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+
+        items = self.frontend.get("/api/items/").json()["items"]
+        item = next(row for row in items if row["public_id"] == str(self.item.public_id))
+        self.assertEqual(item["effective_value"], "180.00")
+        self.assertEqual(item["accepted_ebay_category"], "Scanners")
+        self.assertIsNone(item["undo_valuation_run_id"])
 
     def test_valuation_history_returns_saved_evidence(self):
         valuation = ValuationRun.objects.create(

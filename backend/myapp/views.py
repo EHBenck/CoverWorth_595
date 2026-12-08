@@ -1,6 +1,7 @@
 import json
 from decimal import Decimal
 from time import sleep
+from unittest import result
 from uuid import UUID
 
 import requests
@@ -21,16 +22,23 @@ from django.http import FileResponse, Http404, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 from django.views.decorators.csrf import ensure_csrf_cookie
 from django.views.decorators.http import require_http_methods, require_POST, require_GET
 
 from myapp.forms import ItemForm
-from myapp.models import Inventory, Item, Location, ValuationRun, ValuationSourceResult, ComparableListing, Category, AttachmentType, Attachment
+from myapp.models import Inventory, Item, Location, ValuationRun, ValuationSourceResult, ValuationSourceResult, ComparableListing, Category, AttachmentType, Attachment, InventoryValueSnapshot
 from .reports.csv import build_csv_report
 from .reports.pdf import build_pdf_report
 
-from inventory_manager.pipeline.ebay_client import search_ebay
-from inventory_manager.pipeline.poc_valuation import estimate
+from inventory_manager.pipeline.ebay_client import search_ebay, search_ebay_category_catalog, suggest_ebay_categories, get_common_ebay_categories
+from inventory_manager.pipeline.poc_valuation import estimate, summarize_comparables
+from inventory_manager.pipeline.comparables import normalize_title, select_sectional_fallback
+import logging
+from django.conf import settings
+from inventory_manager.pipeline.ml_comparables import select_ml_comparables, load_comparable_model
+from datetime import timedelta
+from inventory_manager.pipeline.schemas import Listing
 
 def _attachment_file_url(attachment):
     """Keep private storage paths out of API responses."""
@@ -78,7 +86,12 @@ def auth_login(request):
         return JsonResponse({"error": "Invalid username or password."}, status=401)
 
     login(request, user)
-    return JsonResponse({"authenticated": True, "username": user.get_username()})
+    return JsonResponse({
+        "authenticated": True,
+        "username": user.username,
+        "first_name": user.first_name,
+        "last_name": user.last_name,
+    })
 
 
 @require_POST
@@ -156,7 +169,7 @@ def auth_register(request):
 
     login(request, user, backend="django.contrib.auth.backends.ModelBackend")
     return JsonResponse(
-        {"authenticated": True, "username": user.get_username()},
+        {"authenticated": True, "username": user.get_username(), "first_name": user.first_name, "last_name": user.last_name},
         status=201,
     )
 
@@ -821,11 +834,28 @@ def dashboard_summary(request):
         )
     ]
 
+    last_month_end = timezone.localdate().replace(day=1) - timedelta(days=1)
+    baseline = InventoryValueSnapshot.objects.filter(
+        inventory=user_inventory,
+        month_end=last_month_end,
+    ).first()
+
+    def percent_change(current, previous):
+        if previous is None or previous == 0:
+            return None
+        return float(round((current - previous) / previous * 100, 1))
+    
     payload = {
         "summary": {
             "total_items": total_items,
             "estimated_value": float(estimated_value),
             "purchase_value": float(purchase_value),
+            "estimated_value_change_pct": percent_change(
+                estimated_value, baseline.estimated_value if baseline else None
+            ),
+            "purchase_value_change_pct": percent_change(
+                purchase_value, baseline.purchase_value if baseline else None
+            ),
             "items_needing_attention": items.filter(
                 valuation_date__isnull=True
             ).count(),
@@ -1226,6 +1256,7 @@ def item_list(request):
             "inventory",
             "category",
             "location",
+            "accepted_valuation_run",
         )
         .filter(
             inventory=active_inventory,
@@ -1273,6 +1304,7 @@ def item_list(request):
                     if item.category
                     else None
                 ),
+                "category_id": str(item.category.public_id) if item.category_id else None,
                 "location": (
                     item.location.path
                     if item.location
@@ -1297,6 +1329,21 @@ def item_list(request):
                     else None
                 ),
                 "effective_value_source": item.effective_value_source,
+                "accepted_ebay_category": (
+                 item.accepted_valuation_run.input_snapshot.get("ebay_category_label")
+                 if item.accepted_valuation_run and item.effective_value_source == "estimated"
+                 else None
+                ),
+                "undo_valuation_run_id": (
+                    str(item.accepted_valuation_run.public_id)
+                    if item.accepted_valuation_run
+                    and item.valuation_undo_snapshot is not None
+                    and item.manual_value is None
+                    else None
+                ),
+                "valuation_date": (
+                    item.valuation_date.isoformat() if item.valuation_date else None
+                ),
                 "updated_at": item.updated_at.isoformat(),
                 "primary_photo_url": _primary_photo_url(item),
             }
@@ -1832,10 +1879,166 @@ def attachment_detail_api(request, attachment_id):
     if attachment.item.inventory.owner != request.user:
         return JsonResponse({"success": False, "error": "Access denied."}, status=403)
 
+    was_cover = attachment.is_primary
     attachment.archived_at = timezone.now()
-    attachment.save(update_fields=["archived_at"])
-
+    attachment.is_primary = False
+    attachment.save(update_fields=["archived_at", "is_primary"])
+    
+    if was_cover and attachment.file_type == "photo":
+        # Deleting the cover photo promotes the newest remaining photo.
+        replacement = attachment.item.attachments.filter(
+            file_type="photo",
+            archived_at__isnull=True,
+        ).order_by("-uploaded_at").first()
+        if replacement is not None:
+            replacement.is_primary = True
+            replacement.save(update_fields=["is_primary"])
+    
     return JsonResponse({"success": True, "message": "Attachment deleted successfully."})
+    
+    
+@require_POST
+def attachment_primary_api(request, attachment_id):
+    """Make one photo the cover photo of its item."""
+    if not request.user.is_authenticated:
+        return JsonResponse({"error": "Authentication required."}, status=401)
+    
+    attachment = Attachment.objects.filter(
+        Q(item__archived_at__isnull=True) | Q(item__is_archived=True),
+        public_id=attachment_id,
+        archived_at__isnull=True,
+        item__inventory__archived_at__isnull=True,
+    ).select_related("item__inventory").first()
+    if attachment is None:
+        return JsonResponse({"success": False, "error": "Attachment not found."}, status=404)
+    if attachment.item.inventory.owner != request.user:
+        return JsonResponse({"success": False, "error": "Access denied."}, status=403)
+    if attachment.file_type != "photo":
+        return JsonResponse(
+            {"success": False, "error": "Only photos can be the cover photo."},
+            status=400,
+        )
+    
+    with transaction.atomic():
+        Attachment.objects.filter(
+            item=attachment.item,
+            is_primary=True,
+        ).exclude(pk=attachment.pk).update(is_primary=False)
+        if not attachment.is_primary:
+            attachment.is_primary = True
+            attachment.save(update_fields=["is_primary"])
+    
+    return JsonResponse({
+        "success": True,
+        "message": "Cover photo updated.",
+        "attachment": {"public_id": str(attachment.public_id), "is_primary": True},
+    })
+
+@require_GET
+def ebay_category_suggestions_api(request):
+    if not request.user.is_authenticated:
+        return JsonResponse({"error": "Authentication required."}, status=401)
+
+    mode = request.GET.get("mode")
+    query = request.GET.get("q", "").strip()
+    if mode != "common" and not query:
+        return JsonResponse({"error": "Enter a product type."}, status=400)
+
+    try:
+        if mode == "common":
+            choices = get_common_ebay_categories()
+        elif mode == "browse":
+            choices = search_ebay_category_catalog(query)
+        else:
+            choices = suggest_ebay_categories(query)
+    except (requests.exceptions.RequestException, RuntimeError, ValueError, KeyError):
+        return JsonResponse({"error": "Unable to load eBay categories."}, status=502)
+
+    return JsonResponse({"categories": choices})
+
+@transaction.atomic
+def _save_valuation_preview(*, item, user, result, results_found, snapshot):
+    valuation_run = None
+    if result["estimate"] is not None:
+            valuation_run = ValuationRun.objects.create(
+                item=item,
+                requested_by=user,
+                valuation_type="automated",
+                status="success",
+                estimated_amount=Decimal(str(result["estimate"])),
+                currency="USD",
+                range_low=(
+                    Decimal(str(result["low"]))
+                    if result.get("low") is not None
+                    else None
+                ),
+                range_high=(
+                    Decimal(str(result["high"]))
+                    if result.get("high") is not None
+                    else None
+                ),
+                sample_count=result["n"],
+                algorithm_version="poc_v1",
+                input_snapshot=snapshot,
+                started_at=timezone.now(),
+                completed_at=timezone.now(),
+            )
+            source_result = ValuationSourceResult.objects.create(
+            valuation_run=valuation_run,
+            source="ebay",
+            status="success",
+            results_found=results_found,
+            results_used=result["n"],
+            source_estimate=Decimal(str(result["estimate"])),
+            currency="USD",
+            )
+    
+            for listing in result["comparables"]:
+                ComparableListing.objects.create(
+                source_result=source_result,
+                external_listing_id=listing.listing_id,
+                url=listing.url,
+                title=listing.title,
+                price=listing.price,
+                currency="USD",
+                condition_normalized=listing.condition or "",
+                included_in_estimate=True,
+                metadata={
+                    "seller_username": listing.seller_username,
+                    "image_url": listing.image_url,
+                },
+            )
+    return valuation_run
+
+def _valuation_preview_response(item, query, result, valuation_run):
+      return JsonResponse({
+            "item_id": str(item.public_id),
+            "item_name": item.name,
+            "query": query,
+            "estimate": result["estimate"],
+            "range_low": result.get("low"),
+            "range_high": result.get("high"),
+            "comparables": [
+                {
+                    "title": listing.title,
+                    "price": float(listing.price),
+                    "url": listing.url,
+                    "listing_id": listing.listing_id,
+                    "condition": listing.condition or "",
+                }
+                for listing in result["comparables"]
+            ],
+            "sample_count": result["n"],
+            "confidence": result["confidence"],
+            "source": "ebay",
+            "currency": "USD",
+            "valuation_run_id": (
+                str(valuation_run.public_id)
+                if valuation_run is not None
+                else None
+            ),
+            "message": result.get("message"),
+        })
 
 @require_POST
 def item_valuation_api(request, item_id):
@@ -1854,88 +2057,180 @@ def item_valuation_api(request, item_id):
         for part in [item.name, item.brand, item.model_number]
         if part and part.strip()
     )
+    search_parts = [item.name.strip()]
+    for part in (item.brand, item.model_number):
+        part = (part or "").strip()
+        search_text = " ".join(" ".join(search_parts).casefold().split())
+        part_text = " ".join(part.casefold().split())
+        if part_text and f" {part_text} " not in f" {search_text} ":
+            search_parts.append(part)
+    search_query = " ".join(search_parts).strip()
     condition = (
         "new"
         if item.condition == "new"
         else "used"
     )
+    category_id = request.GET.get("ebay_category_id", "").strip()
+    if category_id and (not category_id.isascii() or not category_id.isdecimal()):
+        return JsonResponse({"error": "Invalid eBay category ID."}, status=400)
+    category_label = request.GET.get("ebay_category_label", "").strip()[:300]
     try: 
-        rows = search_ebay(query)
-        result = estimate(rows, query, want_condition=condition)
+        rows = search_ebay(search_query, category_id=category_id or None)
+        result = estimate(
+            rows,
+            search_query,
+            want_condition=condition,
+            item_name=item.name,
+            brand=item.brand,
+            model_number=item.model_number,
+        )
     # ValueError / KeyError: eBay answered, but not with the listing JSON we expect.
     except (requests.exceptions.RequestException, RuntimeError, ValueError, KeyError):
         return JsonResponse({"error": "Unable to retrieve eBay listings"}, status=502,)
     
-    valuation_run = None
+    name = f" {normalize_title(item.name)} "
+    brand = (item.brand or "").strip()
+    if (
+        result["estimate"] is None
+        and category_id == "38208"
+        and condition == "used"
+        and not (item.model_number or "").strip()
+        and brand
+        and (" sectional " in name or " l shaped " in name)
+    ):
+        fallback_query = f"{brand} sectional sofa"
+        try:
+            fallback_rows = search_ebay(fallback_query, category_id=category_id)
+        except (requests.exceptions.RequestException, RuntimeError, ValueError, KeyError):
+            pass  # Keep the original result if the retry fails.
+        else:
+            selected = select_sectional_fallback(
+                fallback_rows, item_name=item.name, brand=brand, want_condition=condition,
+            )
+            fallback = summarize_comparables(selected, fallback_query, want_condition=condition)
+            if fallback["estimate"] is not None:
+                rows = fallback_rows
+                result = fallback
+                result["matching_method"] = "sectional_fallback"
+                result["message"] = f"Broader match: used {brand} sectionals."
+    if (
+        settings.VALUATION_ML_FALLBACK_ENABLED
+        and result["estimate"] is None
+        and condition == "used"
+        and category_id
+        and brand
+        and (item.model_number or "").strip()
+    ):
+        try:
+            selected = select_ml_comparables(rows, item.name, condition)
+            ml_result = summarize_comparables(
+                selected, search_query, want_condition=condition
+            )
+            if ml_result["estimate"] is not None:
+                ml_result["model_version"] = load_comparable_model()["model_version"]
+        except Exception:
+            logging.getLogger(__name__).exception("ML valuation fallback failed")
+        else:
+            if ml_result["estimate"] is not None:
+                result = ml_result
+                result["matching_method"] = "ml_fallback"
+                result["message"] = (
+                    "Estimate uses ML-assisted matching. Review the listings before accepting."
+                )
+            elif ml_result["n"] > result["n"]:
+                result = ml_result
 
-    if result["estimate"] is not None:
-        valuation_run = ValuationRun.objects.create(
-            item=item,
-            requested_by=request.user,
-            valuation_type="automated",
-            status="success",
-            estimated_amount=Decimal(str(result["estimate"])),
-            currency="USD",
-            range_low=(
-                Decimal(str(result["low"]))
-                if result.get("low") is not None
-                else None
-            ),
-            range_high=(
-                Decimal(str(result["high"]))
-                if result.get("high") is not None
-                else None
-            ),
-            sample_count=result["n"],
-            algorithm_version="poc_v1",
-            input_snapshot={
-                "query": query,
-                "condition": condition,
-                "source": "ebay",
-                "confidence": result["confidence"],
-            },
-            started_at=timezone.now(),
-            completed_at=timezone.now(),
-        )
-        source_result = ValuationSourceResult.objects.create(
-        valuation_run=valuation_run,
-        source="ebay",
-        status="success",
+    valuation_run = _save_valuation_preview(
+        item=item,
+        user=request.user,
+        result=result,
         results_found=len(rows),
-        results_used=result["n"],
-        source_estimate=Decimal(str(result["estimate"])),
-        currency="USD",
-        )
+        snapshot={
+            "query": query,
+            "condition": condition,
+            "source": "ebay",
+            "confidence": result["confidence"],
+            "ebay_category_id": category_id or None,
+            "ebay_category_label": (category_label or None) if category_id else None,
+            "matching_method": result.get("matching_method", "rules"),
+            "model_version": result.get("model_version"),
+        },
+    )
+    return _valuation_preview_response(item, query, result, valuation_run)
 
-        for listing in result["comparables"]:
-            ComparableListing.objects.create(
-            source_result=source_result,
-            external_listing_id=listing.listing_id,
-            url=listing.url,
+def _recalculate_valuation_preview(valuation_run, excluded_ids):
+    saved_listings = ComparableListing.objects.filter(
+        source_result__valuation_run=valuation_run,
+        included_in_estimate=True,
+        price__isnull=False,
+    ).exclude(external_listing_id__in=excluded_ids).order_by("pk")
+
+    rows = [
+        Listing(
             title=listing.title,
             price=listing.price,
-            currency="USD",
-            condition_normalized=listing.condition or "",
-            included_in_estimate=True,
+            condition=listing.condition_normalized,
+            listing_id=listing.external_listing_id,
+            url=listing.url,
+            seller_username=listing.metadata.get("seller_username", ""),
+            image_url=listing.metadata.get("image_url", ""),
         )
+        for listing in saved_listings
+    ]
 
-    return JsonResponse({
-        "item_id": str(item.public_id),
-        "item_name": item.name,
-        "query": query,
-        "estimate": result["estimate"],
-        "range_low": result.get("low"),
-        "range_high": result.get("high"),
-        "sample_count": result["n"],
+    snapshot = valuation_run.input_snapshot
+    return summarize_comparables(
+        rows,
+        snapshot.get("query", valuation_run.item.name),
+        want_condition=snapshot.get("condition", "used"),
+    )
+
+@require_POST
+def exclude_valuation_comparable_api(request, item_id):
+    if not request.user.is_authenticated:
+        return JsonResponse({"error": "Authentication required."}, status=401)
+
+    try:
+        run_id = UUID(request.POST.get("valuation_run_id", ""))
+    except ValueError:
+        return JsonResponse({"error": "Invalid valuation run ID."}, status=400)
+
+    run = ValuationRun.objects.select_related("item").filter(
+        public_id=run_id,
+        item__public_id=item_id,
+        item__inventory__owner=request.user,
+        item__archived_at__isnull=True,
+        item__inventory__archived_at__isnull=True,
+        status="success",
+    ).first()
+    if run is None:
+        return JsonResponse({"error": "Valuation not found."}, status=404)
+
+    listing_id = request.POST.get("listing_id", "").strip()
+    listings = ComparableListing.objects.filter(
+        source_result__valuation_run=run,
+        included_in_estimate=True,
+    )
+    if not listing_id or not listings.filter(external_listing_id=listing_id).exists():
+        return JsonResponse({"error": "Listing is not part of this valuation."}, status=400)
+
+    result = _recalculate_valuation_preview(run, {listing_id})
+    snapshot = {
+        **run.input_snapshot,
         "confidence": result["confidence"],
-        "source": "ebay",
-        "currency": "USD",
-        "valuation_run_id": (
-            str(valuation_run.public_id)
-            if valuation_run is not None
-            else None
-        ),
-    })
+        "parent_valuation_run_id": str(run.public_id),
+        "excluded_listing_id": listing_id,
+    }
+    revised = _save_valuation_preview(
+        item=run.item,
+        user=request.user,
+        result=result,
+        results_found=listings.count(),
+        snapshot=snapshot,
+    )
+    return _valuation_preview_response(
+        run.item, snapshot.get("query", run.item.name), result, revised,
+    )
 
 @require_GET
 def item_valuation_history_api(request, item_id):
@@ -2067,17 +2362,34 @@ def accept_valuation_api(request, item_id):
                     status=400,
                 )
 
+            if item.accepted_valuation_run_id != valuation_run.pk or item.manual_value is not None:
+                item.valuation_undo_snapshot = {
+                    "current_estimated_amount": (
+                        str(item.current_estimated_amount)
+                        if item.current_estimated_amount is not None else None
+                    ),
+                    "manual_value": (
+                        str(item.manual_value) if item.manual_value is not None else None
+                    ),
+                    "valuation_date": (
+                        item.valuation_date.isoformat() if item.valuation_date else None
+                    ),
+                    "accepted_valuation_run_id": item.accepted_valuation_run_id,
+                }
             # Accept is an explicit choice to use this estimate instead of the
             # previous manual override, including defaults saved by older clients.
             item.current_estimated_amount = valuation_run.estimated_amount
+            item.accepted_valuation_run = valuation_run
             item.manual_value = None
             item.valuation_date = timezone.now()
             item.save(
                 update_fields=[
                     "current_estimated_amount",
+                    "accepted_valuation_run",
                     "manual_value",
                     "valuation_date",
                     "updated_at",
+                    "valuation_undo_snapshot",
                 ]
             )
 
@@ -2089,12 +2401,64 @@ def accept_valuation_api(request, item_id):
                 "effective_value_source": item.effective_value_source,
                 "manual_value": None,
                 "valuation_run_id": str(valuation_run.public_id),
+                "accepted_ebay_category": valuation_run.input_snapshot.get("ebay_category_label"),
+                "undo_valuation_run_id": (
+                    str(valuation_run.public_id)
+                    if item.valuation_undo_snapshot is not None
+                    else None
+                ),
                 "valuation_date": item.valuation_date.isoformat(),
             })
     except OperationalError as error:
         return _inventory_busy_response(error)
 
+@require_POST
+def undo_valuation_api(request, item_id):
+    if not request.user.is_authenticated:
+        return JsonResponse({"error": "Authentication required."}, status=401)
 
+    try:
+        with transaction.atomic():
+            _lock_inventory_owner(request.user)
+            item = Item.objects.filter(
+                public_id=item_id,
+                inventory__owner=request.user,
+                archived_at__isnull=True,
+                inventory__archived_at__isnull=True,
+            ).first()
+
+            if item is None:
+                return JsonResponse({"error": "Item not found."}, status=404)
+
+            snapshot = item.valuation_undo_snapshot
+            run = item.accepted_valuation_run
+            expected_run_id = request.POST.get("valuation_run_id")
+            if (
+                snapshot is None
+                or run is None
+                or str(run.public_id) != expected_run_id
+                or item.manual_value is not None
+            ):
+                return JsonResponse(
+                    {"error": "This valuation can no longer be undone."},
+                    status=409,
+                )
+
+            item.current_estimated_amount = snapshot["current_estimated_amount"]
+            item.manual_value = snapshot["manual_value"]
+            item.valuation_date = parse_datetime(snapshot["valuation_date"]) if snapshot["valuation_date"] else None
+            item.accepted_valuation_run = item.valuation_runs.filter(
+                pk=snapshot["accepted_valuation_run_id"]
+            ).first()
+            item.valuation_undo_snapshot = None
+            item.save(update_fields=[
+                "current_estimated_amount", "manual_value", "valuation_date",
+                "accepted_valuation_run", "valuation_undo_snapshot", "updated_at",
+            ])
+            return JsonResponse({"success": True})
+    except OperationalError as error:
+        return _inventory_busy_response(error)
+    
 def category_payload(category):
     items = list(
         category.items.filter(archived_at__isnull=True).order_by("-updated_at")
