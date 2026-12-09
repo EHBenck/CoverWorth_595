@@ -22,8 +22,8 @@ fi
 current=$(git rev-parse HEAD)
 target=$(git rev-parse --verify "$1^{commit}")
 
-if ! git merge-base --is-ancestor "$target" origin/test-env; then
-    echo "Target is not in origin/test-env. Fetch origin and verify the commit." >&2
+if ! git merge-base --is-ancestor "$target" origin/main; then
+    echo "Target is not in origin/main. Fetch origin and verify the commit." >&2
     exit 1
 fi
 
