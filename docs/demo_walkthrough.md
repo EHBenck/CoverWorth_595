@@ -64,7 +64,7 @@ changes the existing demo user's password. If the password is lost:
 .\.venv\Scripts\python.exe backend\manage.py seed_demo --reset
 ```
 
-`--reset` erases the contents of the two seeded demo inventories. It does
+`--reset` erases the contents of the three seeded demo inventories. It does
 not remove other users or reset the demo password. Seeding is blocked when
 `DEBUG=False`; remote development PostgreSQL additionally requires explicit
 `--allow-remote-db`. Do not use this on shared data.
@@ -93,17 +93,18 @@ password. Both terminals must stay running while you use the app; use
 
 1. **Dashboard:** review the item and estimated/purchase-value summary for
    the currently selected demo inventory.
-2. **Inventories:** use the inventory switcher to change between
-   `Demo - Home & Personal` (7 items) and `Demo - Collectibles` (3 items).
-3. **Categories and locations:** inspect `Electronics` and nested paths
-   including `Home → Office → Desk`; filter items by location.
-4. **Items:** open the Dell laptop and Sony headphones. Their values are
-   **manual example values**, not live marketplace estimates. Edit an item,
-   save changes, and see that it stays in its correct inventory.
-5. **Valuations:** review saved manual values. Live eBay estimates require
-   separate credentials and are *not* part of the offline demo. The prototype
-   supports a limited iPhone 13 comparison; don't promise universal valuations.
-6. **Reports:** export the active inventory as CSV or PDF.
+2. **Inventories:** use the switcher to open Collectibles, Rental Properties,
+   and Small Business. One demo login has access to all three.
+3. **Categories and locations:** review the nested locations and category
+   filters for the selected inventory.
+4. **Items:** review photos, purchase details, and sample manual values.
+   The Fujifilm X-T4, Whirlpool Top-Freezer Refrigerator, and Brother HL-L6200DW Laser Printer
+   each have an alternate photo. In Edit Item, use **Set cover** to switch
+   which photo appears on the inventory card.
+5. **Valuations:** view saved sample values. Live eBay searches require
+   separate credentials.
+6. **Reports:** export the active inventory as a CSV with purchase and current
+   values or a PDF with item photos.
 7. **Reset:** stop or leave servers running and use `seed_demo --reset` in a
    third terminal to restore sample data. Refresh the browser after resetting.
 

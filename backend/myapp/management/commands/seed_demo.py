@@ -4,142 +4,41 @@ Usage: python backend/manage.py seed_demo [--reset]
 The command never contacts eBay or writes to another user's inventories.
 """
 
-from datetime import date, datetime, timezone, timedelta
-from django.utils.timezone import localdate
-from decimal import Decimal
 import os
 import secrets
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
+from django.core.files import File
 from django.core.management.base import BaseCommand, CommandError
 from django.db import IntegrityError, connection, transaction
+from django.utils.timezone import localdate, now
 
+from myapp.management.demo_inventory_data import DEMO_INVENTORIES
 from myapp.models import (
+    Attachment,
+    AttachmentType,
     Category,
     Inventory,
-    InventoryType,
+    InventoryValueSnapshot,
     Item,
     ItemCondition,
     Location,
     ValuationRun,
     ValuationStatus,
     ValuationType,
-    InventoryValueSnapshot
 )
 
 DEMO_USERNAME = "coverworth_demo"
 DEMO_EMAIL = "demo@coverworth.example"
 
-# Static fixture values are intentionally not claimed to be live appraisals.
-# Stable IDs make repeated seed runs update, rather than duplicate, sample rows.
-DEMO_INVENTORIES = (
-    {
-        "slug": "home",
-        "name": "Demo - Home & Personal",
-        "description": "Sample home belongings for a CoverWorth walkthrough.",
-        "inventory_type": InventoryType.HOME,
-        "categories": ("Electronics", "Furniture", "Appliances", "Outdoor Gear"),
-        # (key, display name, parent key): parent always appears first.
-        "locations": (
-            ("home", "Home", None),
-            ("office", "Office", "home"),
-            ("desk", "Desk", "office"),
-            ("living", "Living Room", "home"),
-            ("kitchen", "Kitchen", "home"),
-            ("garage", "Garage", "home"),
-        ),
-        "items": (
-            {
-                "key": "laptop", "name": "Dell XPS 13 Laptop",
-                "category": "Electronics", "location": "office",
-                "brand": "Dell", "condition": ItemCondition.USED,
-                "purchase_date": date(2024, 8, 15), "purchase_amount": "1299.00",
-                "manual_value": "850.00",
-                "description": "13-inch work laptop, charger included.",
-            },
-            {
-                "key": "headphones", "name": "Sony WH-1000XM5 Headphones",
-                "category": "Electronics", "location": "desk",
-                "brand": "Sony", "condition": ItemCondition.LIKE_NEW,
-                "purchase_date": date(2025, 2, 6), "purchase_amount": "349.99",
-                "manual_value": "220.00",
-                "description": "Noise-canceling headphones with carrying case.",
-            },
-            {
-                "key": "iphone13", "name": "Apple iPhone 13 128GB",
-                "category": "Electronics", "location": "desk",
-                "brand": "Apple", "model_number": "iPhone 13 128GB",
-                "condition": ItemCondition.USED,
-                "purchase_date": date(2022, 4, 10), "purchase_amount": "799.00",
-                "description": "Example device for the limited iPhone 13 valuation prototype.",
-            },
-            {
-                "key": "tv", "name": "LG 55-inch OLED TV",
-                "category": "Electronics", "location": "living",
-                "brand": "LG", "condition": ItemCondition.USED,
-                "purchase_date": date(2023, 11, 27), "purchase_amount": "1199.99",
-            },
-            {
-                "key": "desk", "name": "Walnut Writing Desk",
-                "category": "Furniture", "location": "office",
-                "condition": ItemCondition.USED,
-                "purchase_date": date(2020, 6, 12), "purchase_amount": "540.00",
-                "manual_value": "400.00",
-            },
-            {
-                "key": "mixer", "name": "KitchenAid Stand Mixer",
-                "category": "Appliances", "location": "kitchen",
-                "brand": "KitchenAid", "condition": ItemCondition.USED,
-                "purchase_date": date(2024, 3, 4), "purchase_amount": "379.99",
-            },
-            {
-                "key": "tent", "name": "Two-Person Camping Tent",
-                "category": "Outdoor Gear", "location": "garage",
-                "condition": ItemCondition.USED, "quantity": 1,
-                "purchase_date": date(2024, 5, 18), "purchase_amount": "185.00",
-            },
-        ),
-    },
-    {
-        "slug": "collection",
-        "name": "Demo - Collectibles",
-        "description": "Sample collection with different categories and nested locations.",
-        "inventory_type": InventoryType.COLLECTION,
-        "categories": ("Video Games", "Photography", "Music"),
-        "locations": (
-            ("storage", "Collection Storage", None),
-            ("shelf", "Display Shelf", "storage"),
-            ("cabinet", "Camera Cabinet", "storage"),
-        ),
-        "items": (
-            {
-                "key": "switch", "name": "Nintendo Switch OLED",
-                "category": "Video Games", "location": "shelf",
-                "brand": "Nintendo", "condition": ItemCondition.USED,
-                "purchase_date": date(2022, 10, 11), "purchase_amount": "349.99",
-                "manual_value": "210.00",
-            },
-            {
-                "key": "camera", "name": "Fujifilm X-T4 Camera",
-                "category": "Photography", "location": "cabinet",
-                "brand": "Fujifilm", "condition": ItemCondition.LIKE_NEW,
-                "purchase_date": date(2023, 7, 1), "purchase_amount": "1299.00",
-                "manual_value": "925.00",
-            },
-            {
-                "key": "records", "name": "Vinyl Record Collection",
-                "category": "Music", "location": "shelf",
-                "condition": ItemCondition.USED, "quantity": 12,
-                "purchase_date": date(2024, 1, 15), "purchase_amount": "300.00",
-                "description": "Twelve assorted records tracked as one item.",
-            },
-        ),
-    },
-)
+PHOTO_DIR = Path(__file__).resolve().parents[1] / "demo_photos"
 
 
 def demo_id(*parts):
@@ -170,13 +69,48 @@ def upsert_scoped(model, public_id, relation_name, parent, values):
     return obj
 
 
+def photo_keys(item_data):
+    key = item_data["key"]
+    return (key, f"{key}-alternate") if item_data.get("alternate_photo") else (key,)
+
+
+def seed_photo(item, slug, key):
+    """Attach a bundled sample image using the normal private media storage."""
+    source = PHOTO_DIR / f"{slug}-{key}.jpg"
+    storage_name = f"demo_inventory_photos/{source.name}"
+    photo_id = demo_id("photo", slug, key)
+    storage = Attachment._meta.get_field("file").storage
+
+    primary_exists = item.attachments.filter(
+        file_type=AttachmentType.PHOTO,
+        is_primary=True,
+        archived_at__isnull=True,
+    ).exclude(public_id=photo_id).exists()
+    if not storage.exists(storage_name):
+        with source.open("rb") as image:
+            storage_name = storage.save(storage_name, File(image))
+
+    upsert_scoped(
+        Attachment, photo_id, "item", item,
+        {
+            "file": storage_name,
+            "file_type": AttachmentType.PHOTO,
+            "original_filename": source.name,
+            "mime_type": "image/jpeg",
+            "file_size": source.stat().st_size,
+            "is_primary": not primary_exists,
+            "archived_at": None,
+        },
+    )
+
+
 class Command(BaseCommand):
     help = "Seed or restore reproducible sample inventories, items, and valuations for local demos."
 
     def add_arguments(self, parser):
         parser.add_argument(
             "--reset", action="store_true",
-            help="Delete and recreate ONLY the two named demo inventories (including their contents).",
+            help="Delete and recreate ONLY the three named demo inventories (including their contents).",
         )
         parser.add_argument(
             "--allow-remote-db", action="store_true",
@@ -192,6 +126,20 @@ class Command(BaseCommand):
                 "PostgreSQL database, explicitly pass --allow-remote-db."
             )
 
+        if any(
+            not (PHOTO_DIR / f"{spec['slug']}-{key}.jpg").is_file()
+            for spec in DEMO_INVENTORIES
+            for item in spec["items"]
+            for key in photo_keys(item)
+        ):
+            raise CommandError("One or more bundled demo photos are missing.")
+
+        today = localdate()
+        last_month_end = today.replace(day=1) - timedelta(days=1)
+        valuation_timestamp = datetime.combine(
+            today.replace(day=1), datetime.min.time(), tzinfo=timezone.utc,
+        )
+        archived_timestamp = valuation_timestamp - timedelta(days=7)
         password = os.environ.get("COVERWORTH_DEMO_PASSWORD", "").strip()
         if password:
             try:
@@ -228,7 +176,20 @@ class Command(BaseCommand):
 
                 if options["reset"]:
                     ids = [demo_id("inventory", spec["slug"]) for spec in DEMO_INVENTORIES]
-                    Inventory.objects.filter(owner=user, public_id__in=ids).delete()
+                    seeded = Inventory.objects.filter(owner=user, public_id__in=ids)
+                    # Deletion temporarily clears parent links. Two units can
+                    # have rooms with the same name without a root-name conflict.
+                    Location.objects.filter(
+                        inventory__in=seeded, archived_at__isnull=True
+                    ).update(archived_at=now())
+                    seeded.delete()
+
+                # Keep the previous seeded inventory available to restore.
+                Inventory.objects.filter(
+                    owner=user,
+                    public_id=demo_id("inventory", "home"),
+                    archived_at__isnull=True,
+                ).update(archived_at=now())
 
                 for spec in DEMO_INVENTORIES:
                     slug = spec["slug"]
@@ -255,33 +216,27 @@ class Command(BaseCommand):
                             Location, demo_id("location", slug, key), "inventory", inventory,
                             {"name": name, "parent": locations.get(parent_key), "archived_at": None},
                         )
-                        
-                    last_month_end = localdate().replace(day=1) - timedelta(days=1)
-                    demo_purchase = sum(
-                        Decimal(item["purchase_amount"]) for item in spec["items"]
-                    )
-                    demo_estimated = sum(
-                        Decimal(item.get("manual_value", item["purchase_amount"]))
-                        for item in spec["items"]
-                    )
 
-                    InventoryValueSnapshot.objects.get_or_create(
+                    InventoryValueSnapshot.objects.update_or_create(
                         inventory=inventory,
                         month_end=last_month_end,
                         defaults={
-                            "estimated_value": (demo_estimated * Decimal("1.10")).quantize(Decimal("0.01")),
-                            "purchase_value": (demo_purchase * Decimal("0.90")).quantize(Decimal("0.01")),
+                            field: Decimal(amount)
+                            for field, amount in spec["prior_totals"].items()
                         },
                     )
 
                     for item_data in spec["items"]:
+                        archived = item_data.get("archived", False)
                         values = {
                             "name": item_data["name"],
                             "category": categories[item_data["category"]],
                             "location": locations[item_data["location"]],
                             "description": item_data.get("description", ""),
+                            "notes": item_data.get("notes", ""),
                             "brand": item_data.get("brand", ""),
-                            "model_number": item_data.get("model_number", ""),
+                            "model_number": item_data["model_number"],
+                            "serial_number": item_data.get("serial_number", ""),
                             "condition": item_data.get("condition", ItemCondition.UNKNOWN),
                             "quantity": item_data.get("quantity", 1),
                             "purchase_date": item_data.get("purchase_date"),
@@ -290,14 +245,19 @@ class Command(BaseCommand):
                                 Decimal(item_data["manual_value"])
                                 if "manual_value" in item_data else None
                             ),
+                            "valuation_date": (
+                                valuation_timestamp if "manual_value" in item_data else None
+                            ),
                             "current_estimated_amount": None,
-                            "archived_at": None,
-                            "is_archived": False,
+                            "archived_at": archived_timestamp if archived else None,
+                            "is_archived": archived,
                         }
                         item = upsert_scoped(
                             Item, demo_id("item", slug, item_data["key"]),
                             "inventory", inventory, values,
                         )
+                        for key in photo_keys(item_data):
+                            seed_photo(item, slug, key)
                         if values["manual_value"] is not None:
                             upsert_scoped(
                                 ValuationRun,
@@ -314,8 +274,8 @@ class Command(BaseCommand):
                                         "demo_fixture": True,
                                         "note": "Sample manual value; not a live eBay estimate.",
                                     },
-                                    "started_at": datetime(2026, 1, 15, tzinfo=timezone.utc),
-                                    "completed_at": datetime(2026, 1, 15, tzinfo=timezone.utc),
+                                    "started_at": valuation_timestamp,
+                                    "completed_at": valuation_timestamp,
                                 },
                             )
         except (IntegrityError, ValidationError) as exc:
@@ -330,6 +290,11 @@ class Command(BaseCommand):
             "categories": sum(len(spec["categories"]) for spec in DEMO_INVENTORIES),
             "locations": sum(len(spec["locations"]) for spec in DEMO_INVENTORIES),
             "items": sum(len(spec["items"]) for spec in DEMO_INVENTORIES),
+            "archived items": sum(
+                item.get("archived", False)
+                for spec in DEMO_INVENTORIES
+                for item in spec["items"]
+            ),
         }
         self.stdout.write(self.style.SUCCESS(
             "Demo data ready for username '" + DEMO_USERNAME + "': "

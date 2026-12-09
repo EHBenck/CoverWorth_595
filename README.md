@@ -248,10 +248,11 @@ from the repository root:
 On macOS/Linux, use `.venv/bin/python backend/manage.py seed_demo`.
 For a step-by-step Windows walkthrough with both servers and demo login,
 see [docs/demo_walkthrough.md](docs/demo_walkthrough.md).
-The command creates a `coverworth_demo` user (`demo@coverworth.example`), two
-inventories, seven categories, nine nested locations, ten realistic items, and
-sample **manual** valuations. All example values are fictional. It does not
-call eBay or require external API keys. If you leave
+The command creates one `coverworth_demo` login (`demo@coverworth.example`)
+with three inventories for collectors, property managers, and small businesses.
+Each has ten active items and one archived item, with bundled illustrative
+photos, sample manual values, and a fictional month-end baseline. It does not call eBay or require API keys.
+If present, the original seeded Home & Personal inventory is archived. If you leave
 `COVERWORTH_DEMO_PASSWORD` blank in `backend/.env`, the command prints a
 random login password **once** when the user is first created. Store it
 locally; reruns with a blank password preserve it. For consistent demo logins,
@@ -270,7 +271,7 @@ extra records you added alone. For a pristine walkthrough, use:
 .\.venv\Scripts\python.exe backend/manage.py seed_demo --reset
 ```
 
-`--reset` **deletes all contents of the two demo inventories** and recreates
+`--reset` **deletes all contents of the three demo inventories** and recreates
 those inventories. It does not delete the demo login, other inventories owned
 by that login, or other users' data. It is intentionally disabled when
 `DEBUG=False`; on a development PostgreSQL database the command additionally
