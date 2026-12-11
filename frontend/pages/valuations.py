@@ -744,11 +744,10 @@ async def valuations_page():
                 ).classes("w-full border rounded-lg"):
 
                     ui.label(f"Date: {date[:10]}")
-                    ui.label(
-                        f'Estimated range: '
-                        f'${valuation["range_low"]:,.2f} – '
-                        f'${valuation["range_high"]:,.2f}'
-                    )
+                    range_low = valuation.get("range_low")
+                    range_high = valuation.get("range_high")
+                    if range_low is not None and range_high is not None:
+                        ui.label(f"Estimated range: ${range_low:,.2f} – ${range_high:,.2f}")
                     ui.label(
                         f'Comparable listings used: {valuation["sample_count"]}'
                     )

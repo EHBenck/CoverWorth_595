@@ -10,7 +10,7 @@ import pytest
 from nicegui import ui
 from nicegui.testing import User
 
-from tests.ui_helpers import click_button, set_value, sign_in
+from tests.ui_helpers import click_button, click_menu_item, set_value, sign_in
 
 
 
@@ -47,6 +47,28 @@ def accept_fixture_estimate(api, item_id: str) -> None:
         json={"valuation_run_id": response.json()["valuation_run_id"]},
     )
     assert response.status_code == 200, response.text
+
+
+async def test_history_displays_manual_value_without_a_range(
+    user: User, account, api, monkeypatch,
+) -> None:
+    api.create_category("Phones")
+    item_id = api.add_phone(manual_value="115.00")
+    history = [
+        {"estimate": 115.0, "range_low": None, "range_high": None, "sample_count": 0},
+        {"estimate": 120.0, "range_low": 100.0, "range_high": 140.0, "sample_count": 3},
+    ]
+    monkeypatch.setattr(
+        "pages.valuations.fetch_valuation_history", lambda item_id, cookies: {"history": history},
+    )
+    await sign_in(user, account)
+    await user.open("/valuations")
+
+    await user.should_see(marker=f"valuation-value-{item_id}", retries=30)
+    click_menu_item(user, "Valuation History")
+    await user.should_see("$115.00")
+    await user.should_see("$120.00")
+    await user.should_see("Estimated range: $100.00 – $140.00")
 
 
 async def test_preview_and_cancel_preserve_current_value(user: User, account, api) -> None:
